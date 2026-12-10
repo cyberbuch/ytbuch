@@ -19,6 +19,7 @@ pub(crate) struct NewLine {
     pub(crate) net_amount: String,
     pub(crate) vat_amount: String,
     pub(crate) total_amount: String,
+    pub(crate) vat_operation_id: i32,
 }
 
 pub(crate) async fn counterpart_name(
@@ -148,6 +149,7 @@ pub(crate) async fn insert_line(
         )
         .await?;
     }
+    crate::vat_operations::save_line_link(&st.db, id, line.vat_operation_id).await?;
     Ok(id)
 }
 
@@ -155,6 +157,11 @@ pub(crate) async fn drop_line(st: &AppState, line_id: i32) -> Result<(), ApiErro
     invoice_read::exe(
         &st.db,
         &format!("DELETE FROM invoice_line_extra WHERE id = {line_id}"),
+    )
+    .await?;
+    invoice_read::exe(
+        &st.db,
+        &format!("DELETE FROM invoice_line_vat_operation WHERE id = {line_id}"),
     )
     .await?;
     invoice_read::exe(

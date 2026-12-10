@@ -74,6 +74,7 @@ export interface InvoiceLine {
   total_amount: string;
   seller_code?: string;
   keep_amounts?: boolean;
+  vat_operation_id?: number;
 }
 
 export interface InvoiceParty {
@@ -136,6 +137,7 @@ export interface Invoice {
   exclude_vat?: number;
   vat_article?: string;
   margin_kind?: string;
+  vat_operation_id?: number;
   oss_country?: string;
   oss_supply_kind?: string;
   oss_rate_kind?: string;

@@ -72,6 +72,8 @@ export function InvoiceForm({ mode, invoiceId }: Props) {
   const [ossRateKind, setOssRateKind] = useState("standard");
   const [ossQuarter, setOssQuarter] = useState("");
   const [ossQuarters, setOssQuarters] = useState<{ label: string }[]>([]);
+  const [vatOps, setVatOps] = useState<{ id: number; name: string; category: string; rate: string; rate_locked: boolean }[]>([]);
+  const [docOperation, setDocOperation] = useState(0);
   const [ossEnabled, setOssEnabled] = useState(false);
   const [ossCountries, setOssCountries] = useState<{ code: string; name: string; currency: string; standard: string; reduced: string; goods_only: boolean }[]>([]);
   const [customsStatistical, setCustomsStatistical] = useState("");
@@ -180,6 +182,21 @@ export function InvoiceForm({ mode, invoiceId }: Props) {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const r = await api.get<{ items: { id: number; name: string; category: string; rate: string; rate_locked: boolean }[] }>("/v1/vat-operations");
+        if (!cancelled) setVatOps(r.items);
+      } catch {
+        if (!cancelled) setVatOps([]);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!ossCountry || !issueDate) {
       setOssQuarters([]);
       return;
@@ -243,6 +260,7 @@ export function InvoiceForm({ mode, invoiceId }: Props) {
         setOssSupply(inv.oss_supply_kind || "goods");
         setOssRateKind(inv.oss_rate_kind || "standard");
         setOssQuarter(inv.oss_quarter || "");
+        setDocOperation(Number(inv.vat_operation_id || 0));
         setCustomsStatistical(inv.customs_statistical || "");
         setCustomsDuty(inv.customs_duty || "");
         setCustomsVat(inv.customs_vat || "");
@@ -397,6 +415,7 @@ export function InvoiceForm({ mode, invoiceId }: Props) {
       net_amount: l.net_amount,
       vat_amount: l.vat_amount,
       total_amount: l.total_amount,
+      vat_operation_id: l.vat_operation_id ?? 0,
     }));
     const payload = {
       direction,
@@ -422,6 +441,7 @@ export function InvoiceForm({ mode, invoiceId }: Props) {
           : 0,
       vat_article: documentType === "09" ? vatArticle : "",
       margin_kind: marginKind,
+      vat_operation_id: docOperation,
       oss_country: ossCountry,
       oss_supply_kind: ossCountry ? ossSupply : "",
       oss_rate_kind: ossCountry ? ossRateKind : "",
@@ -548,9 +568,22 @@ export function InvoiceForm({ mode, invoiceId }: Props) {
         setItemOpenFor={setItemOpenFor}
         setItemQuery={setItemQuery}
         units={units}
+        operations={vatOps}
+        direction={direction}
       />
       <section className="card invoice-section">
         <h2 className="invoice-section-title">{t("invoices.vat_operation")}</h2>
+        <div className="form-grid" style={{ marginBottom: 10 }}>
+          <div className="field">
+            <label className="label">{t("invoices.vat_operation_document")}</label>
+            <select className="select" value={docOperation} onChange={(e) => setDocOperation(Number(e.target.value))}>
+              <option value={0}>{t("invoices.vat_operation_auto")}</option>
+              {vatOps.filter((o) => o.category === (direction === "in" ? "supplier" : "customer")).map((o) => (
+                <option key={o.id} value={o.id}>{o.name} · {o.rate}%</option>
+              ))}
+            </select>
+          </div>
+        </div>
         <div className="form-grid">
           <div className="field">
             <label className="label">{t("invoices.margin_kind")}</label>

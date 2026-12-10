@@ -14,6 +14,8 @@ export function InvoiceFormLines({
   setItemOpenFor,
   setItemQuery,
   units,
+  operations,
+  direction,
 }: {
   t: (k: string) => string;
   pricedLines: InvoiceLine[];
@@ -24,6 +26,8 @@ export function InvoiceFormLines({
   setItemOpenFor: (i: number) => void;
   setItemQuery: (v: string) => void;
   units: UnitOfMeasure[];
+  operations: { id: number; name: string; category: string; rate: string; rate_locked: boolean }[];
+  direction: string;
 }) {
   return (
     <section className="card invoice-section">
@@ -51,6 +55,7 @@ export function InvoiceFormLines({
                     : t("invoices.unit_price")}
                 </th>
                 <th>{t("products.vat_rate")}</th>
+                <th>{t("invoices.vat_operation")}</th>
                 <th>{t("invoices.line_total")}</th>
                 <th />
               </tr>
@@ -120,6 +125,21 @@ export function InvoiceFormLines({
                         !(VAT_RATES as readonly string[]).includes(l.vat_rate) && (
                           <option value={l.vat_rate}>{l.vat_rate}%</option>
                         )}
+                    </select>
+                  </td>
+                  <td>
+                    <select
+                      className="select"
+                      value={l.vat_operation_id ?? 0}
+                      onChange={(e) => setLine(i, { vat_operation_id: Number(e.target.value) })}
+                    >
+                      <option value={0}>{t("invoices.vat_operation_auto")}</option>
+                      {operations
+                        .filter((o) => o.category === (direction === "in" ? "supplier" : "customer"))
+                        .filter((o) => !o.rate_locked || Number(o.rate) === Number(l.vat_rate))
+                        .map((o) => (
+                          <option key={o.id} value={o.id}>{o.name}</option>
+                        ))}
                     </select>
                   </td>
                   <td className="num">{l.net_amount}</td>

@@ -493,6 +493,10 @@ pub async fn migrate(db: &Client) -> DbResult<()> {
             id INTEGER PRIMARY KEY,
             operation_id INTEGER
         );
+        CREATE TABLE IF NOT EXISTS invoice_line_vat_operation (
+            id INTEGER PRIMARY KEY,
+            operation_id INTEGER
+        );
         CREATE TABLE IF NOT EXISTS invoice_oss (
             id INTEGER PRIMARY KEY,
             country VARCHAR,

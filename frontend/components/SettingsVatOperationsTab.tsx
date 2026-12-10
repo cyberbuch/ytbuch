@@ -5,7 +5,7 @@
 // още по-строго (само име и сметка на контрагента).
 
 import { useCallback, useEffect, useState } from "react";
-import { api } from "../lib/api";
+import { api, getActiveCompany } from "../lib/api";
 import { useI18n } from "./I18nProvider";
 
 interface Operation {
@@ -101,6 +101,8 @@ export function SettingsVatOperationsTab() {
   const [form, setForm] = useState<Operation | null>(null);
   const [isNew, setIsNew] = useState(false);
   const [filter, setFilter] = useState("all");
+  const [defaults, setDefaults] = useState<Record<string, number>>({});
+  const [companyId, setCompanyId] = useState(0);
 
   const load = useCallback(async () => {
     setError("");
@@ -113,6 +115,23 @@ export function SettingsVatOperationsTab() {
       setKinds(ops.protocol_kinds);
       setOssEnabled(ops.oss_enabled);
       setAccounts(acc.items);
+      const co = await getActiveCompany();
+      const cid = Number((co as { id?: number }).id || 0);
+      setCompanyId(cid);
+      if (cid > 0) {
+        const full = await api.get<{ settings?: string }>(`/v1/companies/${cid}`);
+        try {
+          const parsed = JSON.parse(full.settings || "{}") as Record<string, unknown>;
+          const d = parsed.vat_operation_defaults;
+          if (d && typeof d === "object") {
+            const out: Record<string, number> = {};
+            for (const [k, v] of Object.entries(d as Record<string, unknown>)) out[k] = Number(v) || 0;
+            setDefaults(out);
+          }
+        } catch {
+          setDefaults({});
+        }
+      }
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -178,6 +197,45 @@ export function SettingsVatOperationsTab() {
             {f === "all" ? t("common.all") : f === "supplier" ? t("settings.vat_op_supplier") : t("settings.vat_op_customer")}
           </button>
         ))}
+      </div>
+
+      <div className="form-grid" style={{ marginBottom: 12 }}>
+        {["20", "9", "0"].map((r) => (
+          <div className="field" key={r}>
+            <label className="label">{t("settings.vat_op_default")} ({r}%)</label>
+            <select
+              className="select"
+              value={defaults[r] ?? 0}
+              onChange={(e) => setDefaults({ ...defaults, [r]: Number(e.target.value) })}
+            >
+              <option value={0}>—</option>
+              {items.filter((o) => o.rate === r || Number(o.rate) === Number(r)).map((o) => (
+                <option key={o.id} value={o.id}>{o.name}</option>
+              ))}
+            </select>
+          </div>
+        ))}
+        <div className="field" style={{ alignSelf: "end" }}>
+          <button
+            type="button"
+            className="btn"
+            disabled={busy || companyId <= 0}
+            onClick={() => void act(async () => {
+              const full = await api.get<{ settings?: string }>(`/v1/companies/${companyId}`);
+              let obj: Record<string, unknown> = {};
+              try {
+                const parsed = JSON.parse(full.settings || "{}") as unknown;
+                if (parsed && typeof parsed === "object") obj = parsed as Record<string, unknown>;
+              } catch {
+                obj = {};
+              }
+              obj.vat_operation_defaults = defaults;
+              await api.patch(`/v1/companies/${companyId}`, { settings: JSON.stringify(obj) });
+            })}
+          >
+            {t("settings.vat_op_save_defaults")}
+          </button>
+        </div>
       </div>
 
       <div className="table-wrap">

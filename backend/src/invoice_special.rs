@@ -115,6 +115,7 @@ pub async fn issue_protocol(
             net_amount: net_s,
             vat_amount: vat_s,
             total_amount: tot_s,
+            vat_operation_id: 0,
         });
     } else {
         for l in &src_lines {
@@ -135,6 +136,7 @@ pub async fn issue_protocol(
                 net_amount: invoice_money::money(net_c),
                 vat_amount: invoice_money::money(vat_c),
                 total_amount: invoice_money::money(net_c + vat_c),
+                vat_operation_id: 0,
             });
         }
     }
@@ -167,6 +169,7 @@ pub async fn issue_protocol(
         customs_vat: String::new(),
         margin_kind: String::new(),
         oss: crate::oss_invoice::Mark::default(),
+        vat_operation_id: 0,
     };
     let name = invoice_lines::prepare(&st, company, &head, 0).await?;
     let new_id = invoices::insert_header(&st, company, &head, &name, &new_lines).await?;
@@ -273,6 +276,7 @@ pub async fn issue_customs(
         net_amount: base_s,
         vat_amount: vat_s.clone(),
         total_amount: tot_s,
+        vat_operation_id: 0,
     };
     let notes = format!(
         "Митническа декларация № {number} към фактура № {} ({}) — Разчети с митници",
@@ -303,6 +307,7 @@ pub async fn issue_customs(
         customs_vat: vat_s,
         margin_kind: String::new(),
         oss: crate::oss_invoice::Mark::default(),
+        vat_operation_id: 0,
     };
     let name = invoice_lines::prepare(&st, company, &head, 0).await?;
     let new_id = invoices::insert_header(&st, company, &head, &name, &[line]).await?;

@@ -65,6 +65,7 @@ pub(crate) struct Line {
     pub net_amount: String,
     pub vat_amount: String,
     pub total_amount: String,
+    pub vat_operation_id: i32,
 }
 
 pub(crate) struct Extra {
@@ -84,6 +85,7 @@ pub(crate) struct Extra {
     pub customs_vat: String,
     pub margin_kind: String,
     pub oss: crate::oss_invoice::Mark,
+    pub vat_operation_id: i32,
 }
 
 pub(crate) async fn qry(db: &Db, sql: &str) -> Result<Vec<Row>, ApiError> {
@@ -202,7 +204,7 @@ pub(crate) async fn lines_of(db: &Db, invoice_id: i32) -> Result<Vec<Line>, ApiE
         ),
     )
     .await?;
-    Ok(rows
+    let mut out: Vec<Line> = rows
         .iter()
         .map(|r| Line {
             id: cell_i32_at(r, 0),
@@ -216,8 +218,13 @@ pub(crate) async fn lines_of(db: &Db, invoice_id: i32) -> Result<Vec<Line>, ApiE
             vat_amount: cell_str(r, 8),
             total_amount: cell_str(r, 9),
             product_id: cell_i32_at(r, 10),
+            vat_operation_id: 0,
         })
-        .collect())
+        .collect();
+    for l in out.iter_mut() {
+        l.vat_operation_id = crate::vat_operations::line_operation(db, l.id).await;
+    }
+    Ok(out)
 }
 
 fn line_json(l: &Line) -> Value {
@@ -236,13 +243,18 @@ fn line_json(l: &Line) -> Value {
     if l.product_id > 0 {
         v["product_id"] = json!(l.product_id);
     }
+    if l.vat_operation_id > 0 {
+        v["vat_operation_id"] = json!(l.vat_operation_id);
+    }
     v
 }
 
 pub(crate) async fn invoice_value(db: &Db, mut inv: Inv, with_lines: bool) -> Result<Value, ApiError> {
     fill(&mut inv);
     inv.journal_entry_id = posted_entry(db, &inv).await?;
+    let operation_id = crate::vat_operations::invoice_operation(db, inv.id).await;
     let mut v = json!({
+        "vat_operation_id": operation_id,
         "id": inv.id,
         "company_id": inv.company_id,
         "direction": inv.direction,
@@ -409,6 +421,7 @@ pub(crate) async fn save_extra(db: &Db, id: i32, e: &Extra) -> Result<(), ApiErr
         .await?;
     }
     crate::oss_invoice::save(db, id, &e.oss).await?;
+    crate::vat_operations::save_link(db, id, e.vat_operation_id).await?;
     Ok(())
 }
 

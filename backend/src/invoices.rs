@@ -40,6 +40,7 @@ pub(crate) struct Head {
     pub(crate) customs_vat: String,
     pub(crate) margin_kind: String,
     pub(crate) oss: crate::oss_invoice::Mark,
+    pub(crate) vat_operation_id: i32,
 }
 
 fn opt_str(obj: &Map<String, Value>, key: &str, default: &str) -> Result<String, ApiError> {
@@ -90,6 +91,7 @@ fn parse_line(obj: &Map<String, Value>, doc_type: &str) -> Result<NewLine, ApiEr
         net_amount: amount_for_doc(doc_type, &money_field(obj, "net_amount")?),
         vat_amount: amount_for_doc(doc_type, &money_field(obj, "vat_amount")?),
         total_amount: amount_for_doc(doc_type, &money_field(obj, "total_amount")?),
+        vat_operation_id: form::i32_field(obj, "vat_operation_id")?.unwrap_or(0),
     })
 }
 
@@ -226,6 +228,7 @@ fn head_from_create(obj: &Map<String, Value>) -> Result<(Head, Vec<NewLine>), Ap
         customs_duty: opt_money(obj, "customs_duty", "")?,
         customs_vat: opt_money(obj, "customs_vat", "")?,
         oss: crate::oss_invoice::from_obj(obj),
+        vat_operation_id: form::i32_field(obj, "vat_operation_id")?.unwrap_or(0),
     };
     check_head(&head)?;
     let lines = match obj.get("lines") {
@@ -260,6 +263,7 @@ fn overlay(head: &mut Head, obj: &Map<String, Value>) -> Result<Option<Vec<NewLi
     if let Some(v) = form::str_field(obj, "vat_article")? { head.vat_article = v; }
     if let Some(v) = form::str_field(obj, "margin_kind")? { head.margin_kind = v; }
     if obj.keys().any(|k| k.starts_with("oss_")) { head.oss = crate::oss_invoice::from_obj(obj); }
+    if let Some(v) = form::i32_field(obj, "vat_operation_id")? { head.vat_operation_id = v; }
     if obj.contains_key("customs_statistical") {
         head.customs_statistical = opt_money(obj, "customs_statistical", "")?;
     }
@@ -283,6 +287,18 @@ fn overlay(head: &mut Head, obj: &Map<String, Value>) -> Result<Option<Vec<NewLi
 }
 
 /// Марж режим: допустими видове и комбинации; продажната фактура е без ДДС.
+/// Избор на ДДС операция за всеки ред: изрична → от документа → стандартна по
+/// ставка → първата съвпадаща. Документът взима операцията на първия ред.
+async fn resolve_operations(st: &AppState, company: i32, head: &mut Head, lines: &mut [NewLine]) -> Result<(), ApiError> {
+    for l in lines.iter_mut() {
+        l.vat_operation_id = crate::vat_operations::pick(st, company, &head.direction, &l.vat_rate, l.vat_operation_id, head.vat_operation_id).await?;
+    }
+    if head.vat_operation_id == 0 {
+        head.vat_operation_id = lines.first().map(|l| l.vat_operation_id).unwrap_or(0);
+    }
+    Ok(())
+}
+
 fn check_margin(head: &Head, lines: Option<&[NewLine]>) -> Result<(), ApiError> {
     let k = head.margin_kind.trim();
     if k.is_empty() {
@@ -334,6 +350,7 @@ fn head_of(inv: &Inv) -> Head {
         customs_vat: inv.customs_vat.clone(),
         margin_kind: inv.margin_kind.clone(),
         oss: crate::oss_invoice::Mark::default(),
+        vat_operation_id: 0,
     }
 }
 
@@ -355,6 +372,7 @@ fn extra_of(head: &Head, journal_id: i32) -> Extra {
         customs_vat: head.customs_vat.clone(),
         margin_kind: head.margin_kind.clone(),
         oss: head.oss.clone(),
+        vat_operation_id: head.vat_operation_id,
     }
 }
 
@@ -516,8 +534,9 @@ pub async fn create(
     let sub = auth_sub(&st, &headers)?;
     let company = active_or_one(&st, &sub).await?;
     let obj = form::object(&body)?;
-    let (mut head, lines) = head_from_create(obj)?;
+    let (mut head, mut lines) = head_from_create(obj)?;
     crate::oss_invoice::check(crate::oss::enabled(&st.db, company).await, &head.direction, &head.accounting_month, &head.oss, Some(&lines))?;
+    resolve_operations(&st, company, &mut head, &mut lines).await?;
     if head.number.is_empty() {
         head.number = next_out(&st, company, &head.document_type).await?;
     }
@@ -562,8 +581,12 @@ pub async fn update(
     let obj = form::object(&body)?;
     let mut head = head_of(&inv);
     head.oss = crate::oss_invoice::load(&st.db, id).await?;
-    let lines = overlay(&mut head, obj)?;
+    head.vat_operation_id = crate::vat_operations::invoice_operation(&st.db, id).await;
+    let mut lines = overlay(&mut head, obj)?;
     crate::oss_invoice::check(crate::oss::enabled(&st.db, company).await, &head.direction, &head.accounting_month, &head.oss, lines.as_deref())?;
+    if let Some(ls) = lines.as_mut() {
+        resolve_operations(&st, company, &mut head, ls).await?;
+    }
     if (head.direction == "out" || head.document_type == "09") && head.number.is_empty() {
         head.number = next_out(&st, company, &head.document_type).await?;
     }

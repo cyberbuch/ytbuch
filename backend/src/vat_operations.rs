@@ -307,7 +307,7 @@ pub(crate) async fn ensure_defaults(st: &AppState, company: i32) -> Result<usize
     let a4532 = account_by_number(&st.db, company, "4532").await;
     let a4537 = account_by_number(&st.db, company, "4537").await;
     let mut made = 0;
-    let mut add = |name: &str, cat: &str, code: i32, extra: i32, rate: &str, cp: i32, vat: i32, proto: i32, kind: &str| -> Op {
+    let add = |name: &str, cat: &str, code: i32, extra: i32, rate: &str, cp: i32, vat: i32, proto: i32, kind: &str| -> Op {
         Op {
             name: name.to_string(),
             category: cat.to_string(),
@@ -478,4 +478,105 @@ pub async fn copy(State(st): State<AppState>, headers: HeaderMap, Path(id): Path
     let nid = insert(&st, company, &op).await?;
     let rows = invoice_read::qry(&st.db, &format!("{SEL} WHERE id = {nid}")).await?;
     Ok((StatusCode::CREATED, Json(op_json(&rows[0]))))
+}
+/// Операция по id (404, ако не е на фирмата).
+pub(crate) async fn get(db: &Db, company: i32, id: i32) -> Result<Value, ApiError> {
+    let rows = invoice_read::qry(db, &format!("{SEL} WHERE id = {id} AND company_id = {company}")).await?;
+    let Some(r) = rows.first() else {
+        return Err(api_err(StatusCode::NOT_FOUND, "ДДС операцията не е намерена"));
+    };
+    Ok(op_json(r))
+}
+
+/// Стандартните операции по ставка от настройките на фирмата.
+pub(crate) async fn defaults_map(db: &Db, company: i32) -> Map<String, Value> {
+    let rows = invoice_read::qry(db, &format!("SELECT settings FROM companies WHERE id = {company}"))
+        .await
+        .unwrap_or_default();
+    let raw = rows.first().map(|r| cell_str(r, 0)).unwrap_or_default();
+    serde_json::from_str::<Value>(&raw)
+        .ok()
+        .and_then(|v| v.get("vat_operation_defaults").cloned())
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default()
+}
+
+fn rate_key(rate: &str) -> String {
+    let v = crate::dec::or0(rate);
+    crate::dec::text(v, 2).trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Избор на операция за ред: изрична → от документа → стандартна по ставка →
+/// първата съвпадаща по категория и ставка. Не се предлагат операции без
+/// сметка за контрагента и операции с ненулева ставка без ДДС сметка.
+pub(crate) async fn pick(st: &AppState, company: i32, direction: &str, rate: &str, explicit: i32, header: i32) -> Result<i32, ApiError> {
+    let category = if direction == "in" { "supplier" } else { "customer" };
+    let want = rate_key(rate);
+    let usable = |o: &Value| -> bool {
+        o["category"].as_str() == Some(category)
+            && o["counterpart_account_id"].as_i64().unwrap_or(0) > 0
+            && (crate::dec::or0(o["rate"].as_str().unwrap_or("0")) == 0 || o["vat_account_id"].as_i64().unwrap_or(0) > 0)
+    };
+    for id in [explicit, header] {
+        if id <= 0 {
+            continue;
+        }
+        let o = get(&st.db, company, id).await?;
+        if !usable(&o) {
+            return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, format!("ДДС операция „{}“ няма сметка за контрагента или ДДС сметка", o["name"].as_str().unwrap_or(""))));
+        }
+        if o["rate_locked"].as_bool().unwrap_or(false) && rate_key(o["rate"].as_str().unwrap_or("0")) != want {
+            return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, format!("ДДС операция „{}“ е за ставка {}%, а редът е {}%", o["name"].as_str().unwrap_or(""), o["rate"].as_str().unwrap_or("0"), want)));
+        }
+        return Ok(id);
+    }
+    let defs = defaults_map(&st.db, company).await;
+    if let Some(v) = defs.get(&want).and_then(|v| v.as_i64()) {
+        if v > 0 {
+            let o = get(&st.db, company, v as i32).await?;
+            if usable(&o) {
+                return Ok(v as i32);
+            }
+        }
+    }
+    let rows = invoice_read::qry(&st.db, &format!("{SEL} WHERE company_id = {company} AND category = {} ORDER BY id", lit(category))).await?;
+    for r in &rows {
+        let o = op_json(r);
+        if usable(&o) && rate_key(o["rate"].as_str().unwrap_or("0")) == want && o["extra_code"].as_i64().unwrap_or(0) == 0 {
+            return Ok(o["id"].as_i64().unwrap_or(0) as i32);
+        }
+    }
+    Ok(0)
+}
+
+pub(crate) async fn save_link(db: &Db, invoice_id: i32, operation_id: i32) -> Result<(), ApiError> {
+    invoice_read::exe(db, &format!("DELETE FROM invoice_vat_operation WHERE id = {invoice_id}")).await?;
+    if operation_id > 0 {
+        invoice_read::exe(db, &format!("INSERT INTO invoice_vat_operation (id, operation_id) VALUES ({invoice_id}, {operation_id})")).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn save_line_link(db: &Db, line_id: i32, operation_id: i32) -> Result<(), ApiError> {
+    invoice_read::exe(db, &format!("DELETE FROM invoice_line_vat_operation WHERE id = {line_id}")).await?;
+    if operation_id > 0 {
+        invoice_read::exe(db, &format!("INSERT INTO invoice_line_vat_operation (id, operation_id) VALUES ({line_id}, {operation_id})")).await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn line_operation(db: &Db, line_id: i32) -> i32 {
+    invoice_read::qry(db, &format!("SELECT operation_id FROM invoice_line_vat_operation WHERE id = {line_id}"))
+        .await
+        .ok()
+        .and_then(|r| r.first().map(|x| cell_i32_at(x, 0)))
+        .unwrap_or(0)
+}
+
+pub(crate) async fn invoice_operation(db: &Db, invoice_id: i32) -> i32 {
+    invoice_read::qry(db, &format!("SELECT operation_id FROM invoice_vat_operation WHERE id = {invoice_id}"))
+        .await
+        .ok()
+        .and_then(|r| r.first().map(|x| cell_i32_at(x, 0)))
+        .unwrap_or(0)
 }
