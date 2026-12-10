@@ -155,7 +155,7 @@ fn odt_align_totals(bytes: Vec<u8>, tables: &[usize]) -> Result<Vec<u8>, ApiErro
     let mut entries: Vec<(String, Vec<u8>)> = Vec::new();
     for i in 0..archive.len() {
         let mut file = archive.by_index(i).map_err(odt_err)?;
-        let name = file.name().to_string();
+        let name = file.name().map_err(odt_err)?.to_string();
         let mut data = Vec::new();
         file.read_to_end(&mut data).map_err(odt_err)?;
         entries.push((name, data));
@@ -310,6 +310,13 @@ mod tests {
         let h = html(&blocks);
         assert!(h.contains("<table class=\"totals\">"));
         assert!(h.contains("<td align=\"right\">300.00 EUR</td>"));
+    }
+
+    #[test]
+    fn pdf_totals() {
+        let blocks = vec![Block::Head("Тест".into()), Block::Table(vec![vec!["а".into(), "1".into()]]), Block::Totals(vec![vec!["Общо".into(), "1.00".into()]])];
+        let pdf = pdf(&blocks).expect("pdf totals");
+        assert!(pdf.starts_with(b"%PDF"));
     }
 
     #[test]

@@ -36,8 +36,9 @@ pub fn hash_password(email: &str, password: &str) -> String {
 
 /// Нов паролен хеш: argon2id като PHC низ (`$argon2id$...`).
 pub fn hash_new(password: &str) -> Result<String, ApiError> {
-    use argon2::password_hash::rand_core::OsRng;
-    let salt = SaltString::generate(&mut OsRng);
+    let mut raw = [0u8; 16];
+    getrandom::getrandom(&mut raw).map_err(|e| api_err(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let salt = SaltString::encode_b64(&raw).map_err(|e| api_err(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Argon2::default()
         .hash_password(password.as_bytes(), &salt)
         .map(|hash| hash.to_string())

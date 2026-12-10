@@ -32,9 +32,8 @@ pub async fn jwt_secret(db: &Db) -> Result<String, ApiError> {
             return Ok(v.clone());
         }
     }
-    use argon2::password_hash::rand_core::{OsRng, RngCore};
     let mut raw = [0u8; 32];
-    OsRng.fill_bytes(&mut raw);
+    getrandom::getrandom(&mut raw).map_err(|e| api_err(axum::http::StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let secret = hex::encode(raw);
     upsert(db, "auth.jwt_secret", &secret).await?;
     Ok(secret)

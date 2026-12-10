@@ -19,7 +19,22 @@ pub fn render(blocks: &[Block], format: &str) -> Result<Vec<u8>, ApiError> {
 }
 
 pub fn attachment(bytes: Vec<u8>, mime: &str, filename: &str) -> Response {
-    let disp = format!("attachment; filename=\"{filename}\"");
+    // http 1.6 отказва не-ASCII в header-и: ASCII fallback + RFC 5987 filename*.
+    let ascii: String = filename
+        .chars()
+        .map(|c| if c.is_ascii() && c != '"' && c != '\\' { c } else { '_' })
+        .collect();
+    let utf8: String = filename
+        .bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect();
+    let disp = format!("attachment; filename=\"{ascii}\"; filename*=UTF-8''{utf8}");
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, mime)
