@@ -17,7 +17,7 @@ use crate::{api_err, AppState, ApiError};
 const MAX: usize = 50 * 1024 * 1024;
 
 /// В контейнера е volume-ът /uploads; на хоста (тестове) се сочи с env.
-fn dir() -> String {
+pub(crate) fn dir() -> String {
     std::env::var("YTBUCH_UPLOAD_DIR").unwrap_or_else(|_| "/uploads".into())
 }
 
@@ -35,7 +35,7 @@ fn mime_of(name: &str) -> Option<&'static str> {
     }
 }
 
-fn safe(name: &str) -> String {
+pub(crate) fn safe(name: &str) -> String {
     name.chars()
         .map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' })
         .collect()

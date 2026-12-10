@@ -27,6 +27,7 @@ export function ClosingStepsPanel() {
   const { t } = useI18n();
   const [month, setMonth] = useState(currentMonth());
   const [steps, setSteps] = useState<Step[]>([]);
+  const [unissued, setUnissued] = useState(0);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -35,10 +36,12 @@ export function ClosingStepsPanel() {
     setError("");
     try {
       const [y, mo] = m.split("-");
-      const r = await api.get<{ steps: Step[] }>(`/v1/closing-steps?year=${y}&month=${Number(mo)}`);
+      const r = await api.get<{ steps: Step[]; unissued_117: number }>(`/v1/closing-steps?year=${y}&month=${Number(mo)}`);
       setSteps(r.steps);
+      setUnissued(r.unissued_117 ?? 0);
     } catch (e) {
       setSteps([]);
+      setUnissued(0);
       setError(e instanceof Error ? e.message : String(e));
     }
   }, []);
@@ -79,6 +82,7 @@ export function ClosingStepsPanel() {
             <th>{t("closing.step")}</th>
             <th>{t("mfg.status_col")}</th>
             <th>{t("mfg.number")}</th>
+            <th className="num">{t("closing.unissued117")}</th>
           </tr>
         </thead>
         <tbody>
@@ -93,6 +97,7 @@ export function ClosingStepsPanel() {
                 {s.note ? ` · ${s.note === "skipped" ? t("closing.skip") : s.note}` : ""}
               </td>
               <td>{s.number}</td>
+              <td className="num">{s.key === "protocols117" ? unissued : "—"}</td>
             </tr>
           ))}
         </tbody>

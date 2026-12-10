@@ -4,7 +4,7 @@
 // таба (Покупки / Продажби / Без ДДС). Клик върху ред зарежда записа.
 
 import { useCallback, useEffect, useMemo, useState, FormEvent, MouseEvent } from "react";
-import { api, fetchAll, getActiveCompany, ACTIVE_COMPANY_EVENT } from "../../lib/api";
+import { api, downloadFile, fetchAll, getActiveCompany, ACTIVE_COMPANY_EVENT } from "../../lib/api";
 import { formatBgDate, todayIso } from "../../lib/dates";
 import { useI18n } from "../../components/I18nProvider";
 import { RequireAuth } from "../../components/RequireAuth";
@@ -14,6 +14,11 @@ import { AuditHistoryPanel, AuditStampBadge } from "../../components/AuditHistor
 import { AuditEntry } from "../../lib/invoice";
 
 const PAGE_SIZE = 50;
+
+interface EntryFile {
+  id: number;
+  name: string;
+}
 
 interface JournalEntry {
   id: number;
@@ -145,6 +150,7 @@ function JournalInner() {
 
   // модал
   const [modalOpen, setModalOpen] = useState(false);
+  const [files, setFiles] = useState<EntryFile[]>([]);
   const [editingId, setEditingId] = useState<number | null>(null);
   const [readOnly, setReadOnly] = useState(false);
   const [loadingEntry, setLoadingEntry] = useState(false);
@@ -256,6 +262,11 @@ function JournalInner() {
   const openEdit = async (entry: JournalEntry, e?: MouseEvent) => {
     e?.stopPropagation();
     setEditingId(entry.id);
+    setFiles([]);
+    void api
+      .get<{ items: EntryFile[] }>(`/v1/journal/${entry.id}/files`)
+      .then((r) => setFiles(r.items))
+      .catch(() => setFiles([]));
     setReadOnly(!isManualEntry(entry));
     setFormError("");
     setLoadingEntry(true);
@@ -649,6 +660,23 @@ function JournalInner() {
             {readOnly ? (
               <div className="muted" style={{ marginBottom: 14 }}>
                 {t("journal.manual_only_hint")}
+              </div>
+            ) : null}
+
+            {editingId && files.length > 0 ? (
+              <div style={{ marginBottom: 14 }}>
+                <span className="label">{t("journal.files")}</span>{" "}
+                {files.map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    className="btn btn-sm"
+                    style={{ marginLeft: 4 }}
+                    onClick={() => void downloadFile(`/v1/journal/${editingId}/files/${f.id}`, f.name)}
+                  >
+                    {f.name}
+                  </button>
+                ))}
               </div>
             ) : null}
 

@@ -5,7 +5,7 @@
 // създаването; при променени продажби протоколът се трие и създава наново.
 
 import { useCallback, useEffect, useState } from "react";
-import { api, API_BASE, getToken } from "../lib/api";
+import { api, API_BASE, downloadFile, getToken } from "../lib/api";
 import { useI18n } from "./I18nProvider";
 
 interface Row {
@@ -41,7 +41,54 @@ interface Preview {
   blocks: string[];
   notes: string[];
   protocols: Protocol[];
+  unissued_117: number;
   stale: boolean;
+}
+
+interface AttachedFile {
+  id: number;
+  name: string;
+  mime: string;
+  size: number;
+}
+
+function ProtocolFiles({ entryId }: { entryId: number }) {
+  const { t } = useI18n();
+  const [files, setFiles] = useState<AttachedFile[]>([]);
+
+  useEffect(() => {
+    if (entryId <= 0) return;
+    let alive = true;
+    void api
+      .get<{ items: AttachedFile[] }>(`/v1/journal/${entryId}/files`)
+      .then((r) => {
+        if (alive) setFiles(r.items);
+      })
+      .catch(() => {
+        if (alive) setFiles([]);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [entryId]);
+
+  if (files.length === 0) return null;
+  return (
+    <span>
+      {" · "}{t("vat.margin.files")}:{" "}
+      {files.map((f) => (
+        <button
+          key={f.id}
+          type="button"
+          className="btn btn-sm"
+          style={{ marginLeft: 4 }}
+          onClick={() => void downloadFile(`/v1/journal/${entryId}/files/${f.id}`, f.name)}
+        >
+          {f.name}
+        </button>
+      ))}
+    </span>
+  );
 }
 
 function money(raw: string | undefined): string {
@@ -124,7 +171,7 @@ export function VatMarginTab() {
     <div>
       <div style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", marginBottom: 12 }}>
         <input className="input" type="month" style={{ maxWidth: 180 }} value={month} onChange={(e) => setMonth(e.target.value)} />
-        <button className="btn btn-primary" disabled={busy || !pv || pv.blocks.length > 0 || pv.protocols.length > 0} onClick={() => void create()}>
+        <button className="btn btn-primary" disabled={busy || !pv || pv.blocks.length > 0 || pv.protocols.length > 0 || pv.unissued_117 > 0} onClick={() => void create()}>
           {t("vat.margin.create")}
         </button>
         <button className="btn btn-danger" disabled={busy || !pv || pv.protocols.length === 0} onClick={() => void remove()}>
@@ -132,6 +179,9 @@ export function VatMarginTab() {
         </button>
       </div>
       {error && <div className="error-text">{error}</div>}
+      {pv && pv.unissued_117 > 0 && (
+        <div className="error-text">{t("vat.margin.unissued117")}: {pv.unissued_117}</div>
+      )}
       {pv && pv.stale && <div className="error-text">{t("vat.margin.stale")}</div>}
       {pv && pv.blocks.length > 0 && (
         <div className="error-text">
@@ -195,12 +245,14 @@ export function VatMarginTab() {
               {" · "}{t("vat.margin.base")}: {money(deliveries.data.base20)} / {money(deliveries.data.base0)} (0%)
               {" "}<button type="button" className="btn btn-sm" onClick={() => void openPdf("protocol", "deliveries")}>{t("vat.margin.pdf")}</button>
               {" "}<button type="button" className="btn btn-sm" onClick={() => void openPdf("report", "deliveries")}>{t("vat.margin.report")}</button>
+              <ProtocolFiles entryId={deliveries.journal_entry_id} />
             </p>
           )}
           {corrections && (
             <p>
               <strong>{t("vat.margin.corrections")}</strong> {corrections.data.number} · {t("vat.margin.vat")}: {money(corrections.total_vat)}
               {" "}<button type="button" className="btn btn-sm" onClick={() => void openPdf("protocol", "corrections")}>{t("vat.margin.pdf")}</button>
+              <ProtocolFiles entryId={corrections.journal_entry_id} />
             </p>
           )}
         </div>

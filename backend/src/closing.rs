@@ -443,14 +443,16 @@ pub async fn steps(
     let (dep_id, dep_no) = dep.unwrap_or((0, String::new()));
     let (wo_id, wo_no) = writeoff.unwrap_or((0, String::new()));
     let (cl_id, cl_no) = closing.unwrap_or((0, String::new()));
+    let unissued = crate::vat_margin::unissued_117(&st.db, company, &period).await?;
     let steps = json!([
+        step(1, "protocols117", unissued == 0, 0, String::new(), ""),
         step(3, "depreciation", dep_id > 0, dep_id, dep_no, ""),
         step(4, "future", true, 0, String::new(), "няма операции за бъдещи периоди"),
         step(6, "production", mfg_done, mfg_id, String::new(), if mfg_status == "skipped" { "без производство" } else { mfg_status.as_str() }),
         step(7, "writeoff", wo_id > 0, wo_id, wo_no, ""),
         step(8, "closing", cl_id > 0, cl_id, cl_no, ""),
     ]);
-    Ok(Json(json!({ "year": year, "month": month, "period": period, "steps": steps })))
+    Ok(Json(json!({ "year": year, "month": month, "period": period, "steps": steps, "unissued_117": unissued })))
 }
 
 #[cfg(test)]

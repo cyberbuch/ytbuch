@@ -369,6 +369,7 @@ pub async fn show(State(st): State<AppState>, headers: HeaderMap, Query(q): Quer
         "blocks": blocks,
         "notes": notes,
         "protocols": protocols,
+        "unissued_117": unissued_117(&st.db, company, &month).await?,
         "stale": stale,
     })))
 }
@@ -393,6 +394,10 @@ pub async fn create(State(st): State<AppState>, headers: HeaderMap, Json(body): 
     if !existing.is_empty() {
         return Err(api_err(StatusCode::CONFLICT, "вече има протокол за този месец — изтрийте го първо"));
     }
+    let unissued = unissued_117(&st.db, company, &month).await?;
+    if unissued > 0 {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, format!("има {unissued} неиздадени протокола по чл.117 за {month} — издайте ги преди маржа")));
+    }
     let (calcs, blocks, notes) = compute(&st.db, company, &month).await?;
     if !blocks.is_empty() {
         return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, blocks.join("; ")));
@@ -404,7 +409,7 @@ pub async fn create(State(st): State<AppState>, headers: HeaderMap, Json(body): 
     };
     let acc702 = posting::by_id(&st.db, company, a702).await?;
     let acc453 = posting::by_id(&st.db, company, a453).await?;
-    let mut made = Vec::new();
+    let mut made: Vec<(&str, i32)> = Vec::new();
     for kind in ["deliveries", "corrections"] {
         let rows: Vec<&Calc> = calcs
             .iter()
@@ -461,10 +466,21 @@ pub async fn create(State(st): State<AppState>, headers: HeaderMap, Json(body): 
             ),
         )
         .await?;
-        made.push(kind);
+        made.push((kind, entry));
+    }
+    for (kind, entry) in &made {
+        if *entry <= 0 {
+            continue;
+        }
+        let protocol = build_pdf(&st.db, company, &month, kind, "protocol").await?;
+        crate::journal_files::attach_generated(&st.db, *entry, &format!("protokol-chl90-{month}-{kind}.pdf"), &protocol).await?;
+        if *kind == "deliveries" {
+            let report = build_pdf(&st.db, company, &month, kind, "report").await?;
+            crate::journal_files::attach_generated(&st.db, *entry, &format!("otchet-chl120-{month}.pdf"), &report).await?;
+        }
     }
     let _ = notes;
-    Ok(Json(json!({ "month": month, "created": made, "protocols": protocol_rows(&st.db, company, &month).await? })))
+    Ok(Json(json!({ "month": month, "created": made.iter().map(|(k, _)| *k).collect::<Vec<_>>(), "protocols": protocol_rows(&st.db, company, &month).await? })))
 }
 
 pub async fn delete(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<MonthQ>) -> Result<Json<Value>, ApiError> {
@@ -476,6 +492,7 @@ pub async fn delete(State(st): State<AppState>, headers: HeaderMap, Query(q): Qu
     for p in &rows {
         let eid = p["journal_entry_id"].as_i64().unwrap_or(0) as i32;
         if eid > 0 {
+            crate::journal_files::remove_for_entry(&st.db, eid).await?;
             invoice_read::wipe_journal(&st.db, eid).await?;
         }
         let id = p["id"].as_i64().unwrap_or(0) as i32;
@@ -553,14 +570,10 @@ pub struct PrintQ {
 }
 
 /// PDF: протокол по чл.90 ППЗДДС или отчет по чл.120, ал.1 ЗДДС.
-pub async fn print(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<PrintQ>) -> Result<axum::response::Response, ApiError> {
-    let company = active_or_one(&st, &auth_sub(&st, &headers)?).await?;
-    let month = q.month.unwrap_or_default();
-    month_bounds(&month)?;
-    let doc = q.doc.unwrap_or_else(|| "protocol".into());
-    let kind = q.kind.unwrap_or_else(|| "deliveries".into());
+pub(crate) async fn build_pdf(db: &Db, company: i32, month: &str, kind: &str, doc: &str) -> Result<Vec<u8>, ApiError> {
+    month_bounds(month)?;
     let rows = invoice_read::qry(
-        &st.db,
+        db,
         &format!("SELECT kind, data FROM margin_protocols WHERE company_id = {company} AND month = {} AND kind = {} AND status = 'created'", lit(&month), lit(&kind)),
     )
     .await?;
@@ -570,7 +583,7 @@ pub async fn print(State(st): State<AppState>, headers: HeaderMap, Query(q): Que
     let data: Value = serde_json::from_str(&cell_str(row, 1)).unwrap_or(json!({}));
     let empty = Vec::new();
     let prs = data["rows"].as_array().unwrap_or(&empty);
-    let co = invoice_read::qry(&st.db, &format!("SELECT name, eik FROM companies WHERE id = {company}")).await?;
+    let co = invoice_read::qry(db, &format!("SELECT name, eik FROM companies WHERE id = {company}")).await?;
     let (cname, ceik) = match co.first() {
         Some(c) => (cell_str(c, 0), cell_str(c, 1)),
         None => (String::new(), String::new()),
@@ -619,7 +632,48 @@ pub async fn print(State(st): State<AppState>, headers: HeaderMap, Query(q): Que
             vec!["Основа при 0% (чл.146)".into(), data["base0"].as_str().unwrap_or("0.00").to_string()],
         ]));
     }
-    let bytes = crate::report::pdf(&blocks)?;
+    crate::report::pdf(&blocks)
+}
+
+pub async fn print(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<PrintQ>) -> Result<axum::response::Response, ApiError> {
+    let company = active_or_one(&st, &auth_sub(&st, &headers)?).await?;
+    let month = q.month.unwrap_or_default();
+    let doc = q.doc.unwrap_or_else(|| "protocol".into());
+    let kind = q.kind.unwrap_or_else(|| "deliveries".into());
+    let bytes = build_pdf(&st.db, company, &month, &kind, &doc).await?;
     let filename = format!("marj-{month}-{doc}-{kind}.pdf");
     Ok(crate::print_sheet::attachment(bytes, "application/pdf", &filename))
+}
+
+/// Неиздадени протоколи по чл.117 за ДДС месеца: осчетоводени входящи фактури,
+/// изключени от ДДС дневниците, към които няма издаден протокол (09) или
+/// митническа декларация (07). Маржът се създава след тях.
+pub(crate) async fn unissued_117(db: &Db, company: i32, month: &str) -> Result<i64, ApiError> {
+    month_bounds(month)?;
+    let rows = invoice_read::qry(
+        db,
+        &format!(
+            "SELECT i.id FROM invoices i, invoice_extra e, invoice_flags f \
+             WHERE i.id = e.id AND i.id = f.id AND i.company_id = {company} AND i.direction = 'in' AND i.status = 'posted' \
+             AND e.accounting_month = {} AND f.exclude_vat = 1",
+            lit(month)
+        ),
+    )
+    .await?;
+    let mut missing = 0i64;
+    for r in &rows {
+        let id = cell_i32_at(r, 0);
+        let issued = invoice_read::qry(
+            db,
+            &format!(
+                "SELECT i.id FROM invoices i, invoice_extra e WHERE i.id = e.id AND i.company_id = {company} \
+                 AND i.status = 'posted' AND i.document_type IN ('09', '07') AND e.original_invoice_id = {id}"
+            ),
+        )
+        .await?;
+        if issued.is_empty() {
+            missing += 1;
+        }
+    }
+    Ok(missing)
 }

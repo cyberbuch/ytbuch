@@ -421,6 +421,15 @@ pub async fn migrate(db: &Client) -> DbResult<()> {
             quantity VARCHAR,
             description VARCHAR
         );
+        CREATE TABLE IF NOT EXISTS journal_files (
+            id INTEGER PRIMARY KEY,
+            entry_id INTEGER,
+            name VARCHAR,
+            mime VARCHAR,
+            size INTEGER,
+            path VARCHAR,
+            created_at VARCHAR
+        );
         CREATE TABLE IF NOT EXISTS margin_protocols (
             id INTEGER PRIMARY KEY,
             company_id INTEGER,

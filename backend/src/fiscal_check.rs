@@ -33,7 +33,7 @@ const CP_NAME: &str = "Тест Фискален К";
 const PROD_CODE: &str = "TST-FISCAL";
 const BUY_NO: &str = "T-FISCAL-BUY";
 const SELL_NO: &str = "T-FISCAL-SELL";
-const MARK_NOS: &[&str] = &[BUY_NO, SELL_NO, "T-GA-BUY", "T-GA-SELL", "T-GB-BUY", "T-GB-SELL", "T-MAT-AUTO-BUY", "T-MAT-SELL-BUY", "T-MAT-SELL-OUT", "T-MARG-BUY", "T-MARG-SELL", "T-MARG-EXP-BUY", "T-MARG-EXP-SELL", "T-MARG-LOSS-BUY", "T-MARG-LOSS-SELL", "T-MARG-CN"];
+const MARK_NOS: &[&str] = &[BUY_NO, SELL_NO, "T-GA-BUY", "T-GA-SELL", "T-GB-BUY", "T-GB-SELL", "T-MAT-AUTO-BUY", "T-MAT-SELL-BUY", "T-MAT-SELL-OUT", "T-MARG-BUY", "T-MARG-SELL", "T-MARG-EXP-BUY", "T-MARG-EXP-SELL", "T-MARG-LOSS-BUY", "T-MARG-LOSS-SELL", "T-MARG-CN", "T-MARG-117", "T-MARG-117-P"];
 const MARK_CODES: &[&str] = &[PROD_CODE, "TST-GOODS-A", "TST-GOODS-B", "TST-MAT-AUTO", "TST-MAT-SELL"];
 
 /// `next_id` е MAX(id)+1 — паралелните тестове биха разменили id-тата.
@@ -76,6 +76,7 @@ struct Fixture {
 
 /// Изчиства остатъци от прекъснат тест и вдига нови фикстури.
 async fn fixture() -> Option<Fixture> {
+    std::env::set_var("YTBUCH_UPLOAD_DIR", std::env::temp_dir().join("ytbuch-uploads-test"));
     let db = octo().await?;
     db.migrate().await.expect("migrate");
     let st = AppState {
@@ -251,12 +252,15 @@ async fn purge(st: &AppState) {
         for r in &mp {
             let eid = db::cell_i32_at(r, 0);
             if eid > 0 {
+                let _ = crate::journal_files::remove_for_entry(&st.db, eid).await;
                 let _ = invoice_read::wipe_journal(&st.db, eid).await;
             }
         }
         let mj = invoice_read::qry(&st.db, &format!("SELECT id FROM journal_entries WHERE company_id = {company} AND document_type = 'margin_protocol'")).await.unwrap_or_default();
         for r in &mj {
-            let _ = invoice_read::wipe_journal(&st.db, db::cell_i32(r)).await;
+            let eid = db::cell_i32(r);
+            let _ = crate::journal_files::remove_for_entry(&st.db, eid).await;
+            let _ = invoice_read::wipe_journal(&st.db, eid).await;
         }
         let _ = invoice_read::exe(&st.db, &format!("DELETE FROM margin_protocols WHERE company_id = {company}")).await;
         let _ = invoice_read::exe(&st.db, &format!("DELETE FROM opening_balances WHERE company_id = {company} AND description = 'тест марж'")).await;
@@ -819,5 +823,106 @@ async fn margin_blocks_missing_purchase() {
     assert!(!pv["blocks"].as_array().unwrap().is_empty());
     let err = crate::vat_margin::create(State(f.st.clone()), f.headers.clone(), Json(json!({"month": "2031-03"}))).await.expect_err("блок");
     assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    purge(&f.st).await;
+}
+
+/// Генерираните PDF-и се прикачат към контировката на протокола и не се
+/// пипат ръчно; изтриването на протокола ги маха и от диска.
+#[tokio::test]
+async fn margin_protocol_pdf_attachments() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let buy = create_invoice(&f, "T-MARG-BUY", "in", "01", "1", "5800.00", "5800.00", "0.00", "5800.00", "2031-04-05").await;
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_extra SET margin_kind = 'purchase_no_doc' WHERE id = {buy}")).await.unwrap();
+    invoice_post::post_one(&f.st, f.company, buy).await.expect("пост покупка");
+    let sell = create_invoice(&f, "T-MARG-SELL", "out", "01", "1", "8000.00", "8000.00", "0.00", "8000.00", "2031-04-20").await;
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_extra SET margin_kind = 'sale' WHERE id = {sell}")).await.unwrap();
+    invoice_post::post_one(&f.st, f.company, sell).await.expect("пост продажба");
+    crate::vat_margin::create(State(f.st.clone()), f.headers.clone(), Json(json!({"month": "2031-04"}))).await.expect("протокол");
+    let entries = invoice_read::qry(&f.st.db, &format!("SELECT id FROM journal_entries WHERE company_id = {} AND document_type = 'margin_protocol'", f.company)).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    let eid = db::cell_i32(&entries[0]);
+    let Json(files) = crate::journal_files::list(State(f.st.clone()), f.headers.clone(), axum::extract::Path(eid)).await.expect("прикачени");
+    let items = files["items"].as_array().expect("items");
+    assert_eq!(items.len(), 2, "протокол + отчет: {files}");
+    let names: Vec<&str> = items.iter().filter_map(|i| i["name"].as_str()).collect();
+    assert!(names.contains(&"protokol-chl90-2031-04-deliveries.pdf"), "{names:?}");
+    assert!(names.contains(&"otchet-chl120-2031-04.pdf"), "{names:?}");
+    let fid = items[0]["id"].as_i64().expect("id") as i32;
+    let res = crate::journal_files::download(State(f.st.clone()), f.headers.clone(), axum::extract::Path((eid, fid))).await.expect("сваляне");
+    assert_eq!(res.status(), axum::http::StatusCode::OK);
+    let bytes = axum::body::to_bytes(res.into_body(), 10 * 1024 * 1024).await.expect("тяло");
+    assert!(bytes.starts_with(b"%PDF"), "PDF съдържание");
+    let paths = invoice_read::qry(&f.st.db, &format!("SELECT path FROM journal_files WHERE entry_id = {eid}")).await.unwrap();
+    let err = crate::journal_files::upload(State(f.st.clone()), f.headers.clone(), axum::extract::Path(eid), Json(json!({"name": "ръчен.pdf", "data": "eA=="}))).await.expect_err("ръчно качване");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    let err = crate::journal_files::delete(State(f.st.clone()), f.headers.clone(), axum::extract::Path((eid, fid))).await.expect_err("ръчно триене");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    crate::vat_margin::delete(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat_margin::MonthQ { month: Some("2031-04".into()) })).await.expect("изтриване");
+    let left = invoice_read::qry(&f.st.db, &format!("SELECT id FROM journal_files WHERE entry_id = {eid}")).await.unwrap();
+    assert!(left.is_empty());
+    for r in &paths {
+        assert!(!std::path::Path::new(&db::cell_str(r, 0)).exists(), "файлът остава на диска");
+    }
+    purge(&f.st).await;
+}
+
+/// Редът по ръководството: първо протоколите по чл.117, после маржът.
+#[tokio::test]
+async fn margin_requires_art117_protocols_first() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let (code, Json(v)) = invoices::create(
+        State(f.st.clone()),
+        f.headers.clone(),
+        Json(json!({
+            "direction": "in",
+            "document_type": "01",
+            "number": "T-MARG-117",
+            "issue_date": "2031-05-04",
+            "due_date": "2031-05-04",
+            "accounting_month": "2031-05",
+            "counterpart_id": f.counterpart,
+            "exclude_vat": 1,
+            "lines": [{
+                "product_id": f.product,
+                "quantity": "1",
+                "unit_price": "1000.00",
+                "vat_rate": "0",
+                "net_amount": "1000.00",
+                "vat_amount": "0.00",
+                "total_amount": "1000.00",
+            }],
+        })),
+    )
+    .await
+    .expect("ВОП фактура");
+    assert_eq!(code, axum::http::StatusCode::CREATED);
+    let src = v["id"].as_i64().expect("id") as i32;
+    invoice_post::post_one(&f.st, f.company, src).await.expect("пост ВОП");
+    let buy = create_invoice(&f, "T-MARG-BUY", "in", "01", "1", "5800.00", "5800.00", "0.00", "5800.00", "2031-05-05").await;
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_extra SET margin_kind = 'purchase_no_doc' WHERE id = {buy}")).await.unwrap();
+    invoice_post::post_one(&f.st, f.company, buy).await.expect("пост покупка");
+    let sell = create_invoice(&f, "T-MARG-SELL", "out", "01", "1", "8000.00", "8000.00", "0.00", "8000.00", "2031-05-20").await;
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_extra SET margin_kind = 'sale' WHERE id = {sell}")).await.unwrap();
+    invoice_post::post_one(&f.st, f.company, sell).await.expect("пост продажба");
+    let Json(pv) = crate::vat_margin::show(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat_margin::MonthQ { month: Some("2031-05".into()) })).await.expect("преглед");
+    assert_eq!(pv["unissued_117"].as_i64(), Some(1));
+    let Json(st) = crate::closing::steps(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::closing::MonthQ { year: Some("2031".into()), month: Some("5".into()) })).await.expect("стъпки");
+    assert_eq!(st["unissued_117"].as_i64(), Some(1));
+    let s1 = st["steps"].as_array().unwrap().iter().find(|s| s["key"].as_str() == Some("protocols117")).expect("стъпка 1");
+    assert_eq!(s1["status"].as_str(), Some("pending"));
+    let err = crate::vat_margin::create(State(f.st.clone()), f.headers.clone(), Json(json!({"month": "2031-05"}))).await.expect_err("блок");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    let detail = err.1 .0["detail"].as_str().unwrap_or("");
+    assert!(detail.contains("чл.117"), "{detail}");
+    let (pc, Json(p)) = crate::invoice_special::issue_protocol(State(f.st.clone()), f.headers.clone(), axum::extract::Path(src), Some(Json(json!({"number": "T-MARG-117-P"})))).await.expect("протокол чл.117");
+    assert_eq!(pc, axum::http::StatusCode::CREATED);
+    let pid = p["id"].as_i64().expect("id") as i32;
+    invoice_post::post_one(&f.st, f.company, pid).await.expect("пост протокол");
+    let Json(pv2) = crate::vat_margin::show(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat_margin::MonthQ { month: Some("2031-05".into()) })).await.expect("преглед 2");
+    assert_eq!(pv2["unissued_117"].as_i64(), Some(0));
+    let Json(c) = crate::vat_margin::create(State(f.st.clone()), f.headers.clone(), Json(json!({"month": "2031-05"}))).await.expect("марж след чл.117");
+    assert_eq!(c["created"].as_array().unwrap().len(), 1);
     purge(&f.st).await;
 }

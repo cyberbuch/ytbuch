@@ -131,6 +131,16 @@ async fn fixture() -> Option<Fix> {
     let a60101 = account(&st, company, "60101").await;
     let a611 = account(&st, company, "611").await;
     let a701 = account(&st, company, "701").await;
+    // Демо фирмата може да носи стари материални правила 302→601 (от
+    // integration-check). Тестът изисква аналитичната 60101 да е водеща.
+    let _ = invoice_read::exe(
+        &st.db,
+        &format!(
+            "DELETE FROM stock_account_rules WHERE company_id = {company} AND kind = 'material' \
+             AND inventory_account_id = {a302} AND offset_account_id <> {a60101}"
+        ),
+    )
+    .await;
     ensure_rule(&st, company, "material", a302, a60101, 0).await;
     ensure_rule(&st, company, "production", a303, a701, a611).await;
     let mat = product(&st, company, "Тест Материал М", MAT_CODE, a302, 0).await;
