@@ -622,15 +622,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "caseless"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b6fd507454086c8edfd769ca6ada439193cdb209c7681712ef6275cccbfe5d8"
-dependencies = [
- "unicode-normalization",
-]
-
-[[package]]
 name = "cc"
 version = "1.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -696,23 +687,6 @@ name = "color_quant"
 version = "1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d7b894f5411737b7867f4827955924d7c254fc9f4d91a6aad6b097804b1018b"
-
-[[package]]
-name = "comrak"
-version = "0.54.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d5910408554659ed848ff469e67ec83b30f179e72cec286cfdae64d1616f466"
-dependencies = [
- "caseless",
- "entities",
- "finl_unicode",
- "jetscii",
- "phf 0.13.1",
- "phf_codegen 0.13.1",
- "rustc-hash",
- "smallvec",
- "typed-arena",
-]
 
 [[package]]
 name = "const-oid"
@@ -1068,12 +1042,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5ab6bbd053d3cdc62ba3de82aae11530a97bbd5b3a572fbdbcd0f0e545e3ff21"
 
 [[package]]
-name = "entities"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b5320ae4c3782150d900b79807611a59a99fc9a1d61d686faafc24b93fc8d7ca"
-
-[[package]]
 name = "equivalent"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1120,140 +1088,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ferrodoc"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2dcfa54bbbb9d2339be731d9f66a1dafaeefd678fdaaa49ab911c9e7f02e2d70"
-dependencies = [
- "ferrodoc-asciidoc",
- "ferrodoc-ast",
- "ferrodoc-docx",
- "ferrodoc-epub",
- "ferrodoc-html",
- "ferrodoc-ipynb",
- "ferrodoc-latex",
- "ferrodoc-markdown",
- "ferrodoc-odt",
- "ferrodoc-rst",
- "ferrodoc-text",
- "serde_json",
-]
-
-[[package]]
-name = "ferrodoc-asciidoc"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2ef6c47032ca41f7ff7431437b62184224a57bbd5ab76fb5ddd7d16c422e429c"
-dependencies = [
- "ferrodoc-ast",
-]
-
-[[package]]
-name = "ferrodoc-ast"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60865701431140bde6f32f69d7c2ab5421c38127162e6a40b498b99c3ef39561"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
-name = "ferrodoc-docx"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "89c8a1bfb019ca05a891bae6888eefe8a14528b8626f5d122d6a60624a0f94cb"
-dependencies = [
- "ferrodoc-ast",
- "quick-xml",
- "zip 8.6.0",
-]
-
-[[package]]
-name = "ferrodoc-epub"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "713ac9ade0723a134ef48c4c5847c737281179add81fcaf63c060cf1ccf3ab4d"
-dependencies = [
- "ferrodoc-ast",
- "ferrodoc-docx",
- "ferrodoc-html",
- "zip 8.6.0",
-]
-
-[[package]]
-name = "ferrodoc-html"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8d4fc22d25106ee84649e5fb51b5ae3051c80e5760e087b7519ba10a60e18da"
-dependencies = [
- "ferrodoc-ast",
- "html5ever",
- "markup5ever_rcdom",
-]
-
-[[package]]
-name = "ferrodoc-ipynb"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8cbe27e1b0e3a37a7e82678183701d6f1e3bed8dbbbd42ca0ef549cc825e530e"
-dependencies = [
- "ferrodoc-ast",
- "ferrodoc-markdown",
- "serde_json",
-]
-
-[[package]]
-name = "ferrodoc-latex"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "27c4b94c9aba0a3decee282f532bb3c530eb2bb342cec5a5ae07437957be6640"
-dependencies = [
- "ferrodoc-ast",
- "ferrodoc-html",
-]
-
-[[package]]
-name = "ferrodoc-markdown"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f485251461b56dc48d99f16555ab701c3241478d088d5eab10bdf6351db70de"
-dependencies = [
- "comrak",
- "ferrodoc-ast",
- "ferrodoc-html",
-]
-
-[[package]]
-name = "ferrodoc-odt"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "13a9a359c54fdc25e03d1a84ea76818357c86dd04abce7671d93520c62c5e46e"
-dependencies = [
- "ferrodoc-ast",
- "ferrodoc-docx",
- "zip 8.6.0",
-]
-
-[[package]]
-name = "ferrodoc-rst"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc23761f0478564cca83d49205513e84919d3d5b50ddc42f6c166d12bb8a724f"
-dependencies = [
- "ferrodoc-ast",
-]
-
-[[package]]
-name = "ferrodoc-text"
-version = "1.0.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a70c4e6b88a30dcbc29fbf11f881f8904fec67dbb22b41df9fa1607241928153"
-dependencies = [
- "ferrodoc-ast",
-]
-
-[[package]]
 name = "ff"
 version = "0.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1268,12 +1102,6 @@ name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
-
-[[package]]
-name = "finl_unicode"
-version = "1.5.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09ded33109e99472f809cb7495544506eea45e366725dacf2a383e184f660456"
 
 [[package]]
 name = "flate2"
@@ -1957,12 +1785,6 @@ name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4"
-
-[[package]]
-name = "jetscii"
-version = "0.5.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47f142fe24a9c9944451e8349de0a56af5f3e7226dc46f3ed4d4ecc0b85af75e"
 
 [[package]]
 name = "jobserver"
@@ -2781,15 +2603,6 @@ name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a993555f31e5a609f617c12db6250dedcac1b0a85076912c436e6fc9b2c8e6a3"
-
-[[package]]
-name = "quick-xml"
-version = "0.41.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e660451e55124f798a69a5af3f49ccfbefbd41910eefd25caf2393e1f3473ec1"
-dependencies = [
- "memchr",
-]
 
 [[package]]
 name = "quinn"
@@ -4026,18 +3839,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "typed-arena"
-version = "2.0.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6af6ae20167a9ece4bcb41af5b80f8a1f1df981f6391189ce00fd257af04126a"
-
-[[package]]
-name = "typed-path"
-version = "0.12.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "54ec2755506471f54baf5e4bb5499d8e510cc1caf271270e778a736bd2d7336c"
-
-[[package]]
 name = "typed-path"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4624,7 +4425,6 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "chrono",
- "ferrodoc",
  "flate2",
  "getrandom 0.2.17",
  "governor",
@@ -4644,7 +4444,7 @@ dependencies = [
  "tower_governor",
  "tracing",
  "tracing-subscriber",
- "zip 9.9.0",
+ "zip",
 ]
 
 [[package]]
@@ -4743,20 +4543,6 @@ dependencies = [
 
 [[package]]
 name = "zip"
-version = "8.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d04a6b5381502aa6087c94c669499eb1602eb9c5e8198e534de571f7154809b"
-dependencies = [
- "crc32fast",
- "flate2",
- "indexmap",
- "memchr",
- "typed-path 0.12.4",
- "zopfli",
-]
-
-[[package]]
-name = "zip"
 version = "9.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "07db37dec4a7c468df4723fba4cadb4822d1d0f10dbea367100b6a6881b2a9c9"
@@ -4769,7 +4555,7 @@ dependencies = [
  "libc",
  "memchr",
  "nix",
- "typed-path 0.13.0",
+ "typed-path",
  "windows-sys 0.61.2",
  "zeroize",
  "zopfli",
