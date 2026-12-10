@@ -224,6 +224,8 @@ export const enB = {
   "vat.margin.opening": "opening balance",
   "vat.margin.deliveries": "Protocol art.90 PPZDDS",
   "vat.margin.corrections": "Corrections protocol",
+  "vat.margin.pdf": "PDF protocol",
+  "vat.margin.report": "Art.120 report",
   "vat.year": "Year",
   "vat.month": "Month",
   "vat.company": "Registered person",

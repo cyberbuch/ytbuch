@@ -384,6 +384,7 @@ async fn main() {
         .route("/v1/closing-operations/run", post(closing::run))
         .route("/v1/closing-steps", get(closing::steps))
         .route("/v1/vat/margin", get(vat_margin::show).post(vat_margin::create).delete(vat_margin::delete))
+        .route("/v1/vat/margin/print", get(vat_margin::print))
         .route(
             "/v1/opening-balances",
             get(opening::index).post(opening::create),

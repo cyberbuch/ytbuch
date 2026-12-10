@@ -158,11 +158,12 @@ struct Calc {
     corrections_vat: i128,
     corrections_base: i128,
     in_month: bool,
+    docs: Vec<String>,
 }
 
-async fn compute(st: &AppState, company: i32, month: &str) -> Result<(Vec<Calc>, Vec<String>, Vec<String>), ApiError> {
+async fn compute(db: &Db, company: i32, month: &str) -> Result<(Vec<Calc>, Vec<String>, Vec<String>), ApiError> {
     let (first, end, prev_end) = month_bounds(month)?;
-    let ev = events(&st.db, company).await?;
+    let ev = events(db, company).await?;
     let year: i32 = end[..4].parse().unwrap_or(2026);
     let prev_year: i32 = prev_end[..4].parse().unwrap_or(2026);
     let mut products: Vec<i32> = Vec::new();
@@ -208,12 +209,12 @@ async fn compute(st: &AppState, company: i32, month: &str) -> Result<(Vec<Calc>,
         let purchase = if any_purchase {
             Some(sum_until(&ev, p, &end, is_purchase).1)
         } else {
-            opening_price(&st.db, company, p, year).await
+            opening_price(db, company, p, year).await
         };
         let purchase_prev = if sum_until(&ev, p, &prev_end, is_purchase).2 {
             Some(sum_until(&ev, p, &prev_end, is_purchase).1)
         } else {
-            opening_price(&st.db, company, p, prev_year).await
+            opening_price(db, company, p, prev_year).await
         };
         let Some(purchase) = purchase else {
             blocks.push(format!("продукт #{p}: няма покупка по маржа и няма покупна цена в началните салда"));
@@ -238,7 +239,7 @@ async fn compute(st: &AppState, company: i32, month: &str) -> Result<(Vec<Calc>,
         let (base_prior_m, vat_prior_m) = vat_of(prior_amt_m - purchase, &kind);
         let (base_prior_prev, vat_prior_prev) = vat_of(prior_amt_prev - purchase_prev, &kind);
         let _ = new_amt_m;
-        let name = invoice_read::qry(&st.db, &format!("SELECT name FROM products WHERE id = {p} AND company_id = {company}"))
+        let name = invoice_read::qry(db, &format!("SELECT name FROM products WHERE id = {p} AND company_id = {company}"))
             .await
             .ok()
             .and_then(|r| r.first().map(|r| cell_str(r, 0)))
@@ -259,6 +260,7 @@ async fn compute(st: &AppState, company: i32, month: &str) -> Result<(Vec<Calc>,
             corrections_vat: vat_prior_m - vat_prior_prev,
             corrections_base: base_prior_m - base_prior_prev,
             in_month,
+            docs: ev.iter().filter(|e| e.product == p && is_sale(&e.kind) && e.date.as_str() <= end.as_str()).map(|e| e.doc.clone()).collect(),
         });
         if ev.iter().any(|e| e.product == p && is_purchase(&e.kind) && e.qty == 0 && e.date.as_str() <= end.as_str()) {
             notes.push(format!("продукт #{p}: втори покупен документ без количество влиза в покупната цена"));
@@ -269,7 +271,7 @@ async fn compute(st: &AppState, company: i32, month: &str) -> Result<(Vec<Calc>,
     let has_corr = calcs.iter().any(|c| c.corrections_vat != 0 || c.corrections_base != 0);
     if has_corr {
         let prev_proto = invoice_read::qry(
-            &st.db,
+            db,
             &format!("SELECT id FROM margin_protocols WHERE company_id = {company} AND month = {} AND status = 'created'", lit(prev_month)),
         )
         .await?;
@@ -300,6 +302,7 @@ fn calc_json(c: &Calc) -> Value {
         "corrections_base": dec::money(c.corrections_base),
         "corrections_vat": dec::money(c.corrections_vat),
         "in_month": c.in_month,
+        "docs": c.docs,
     })
 }
 
@@ -328,7 +331,7 @@ pub async fn show(State(st): State<AppState>, headers: HeaderMap, Query(q): Quer
     let company = active_or_one(&st, &auth_sub(&st, &headers)?).await?;
     let month = q.month.unwrap_or_default();
     let (first, end, _) = month_bounds(&month)?;
-    let (calcs, blocks, notes) = compute(&st, company, &month).await?;
+    let (calcs, blocks, notes) = compute(&st.db, company, &month).await?;
     let protocols = protocol_rows(&st.db, company, &month).await?;
     let stale = {
         let mut stored: Vec<Value> = Vec::new();
@@ -390,7 +393,7 @@ pub async fn create(State(st): State<AppState>, headers: HeaderMap, Json(body): 
     if !existing.is_empty() {
         return Err(api_err(StatusCode::CONFLICT, "вече има протокол за този месец — изтрийте го първо"));
     }
-    let (calcs, blocks, notes) = compute(&st, company, &month).await?;
+    let (calcs, blocks, notes) = compute(&st.db, company, &month).await?;
     if !blocks.is_empty() {
         return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, blocks.join("; ")));
     }
@@ -499,4 +502,124 @@ pub(crate) async fn register_line(db: &Db, company: i32, entry_id: i32) -> Resul
         "base0": cents(&data["base0"].as_str().unwrap_or("0")).unwrap_or(0),
         "number": data["number"].as_str().unwrap_or(""),
     })))
+}
+/// Приключването на месеца/ДДС изисква актуален протокол, ако има марж продажби.
+pub(crate) async fn closing_guard(db: &Db, company: i32, month: &str) -> Result<(), ApiError> {
+    let (calcs, _, _) = compute(db, company, month).await?;
+    let needed = calcs.iter().any(|c| c.in_month || c.corrections_vat != 0 || c.corrections_base != 0);
+    if !needed {
+        return Ok(());
+    }
+    let rows = invoice_read::qry(
+        db,
+        &format!("SELECT kind, data FROM margin_protocols WHERE company_id = {company} AND month = {} AND status = 'created'", lit(month)),
+    )
+    .await?;
+    if rows.is_empty() {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, format!("има продажби по маржа за {month} без издаден протокол чл.90 ППЗДДС")));
+    }
+    let mut stored: Vec<Value> = Vec::new();
+    for r in &rows {
+        let data: Value = serde_json::from_str(&cell_str(r, 1)).unwrap_or(json!({}));
+        if let Some(rs) = data["rows"].as_array() {
+            stored.extend(rs.iter().cloned());
+        }
+    }
+    let key = |v: &Value| {
+        (
+            v["product_id"].as_i64().unwrap_or(0),
+            v["purchase_price"].as_str().unwrap_or("").to_string(),
+            v["sale_price"].as_str().unwrap_or("").to_string(),
+            v["vat"].as_str().unwrap_or("").to_string(),
+            v["deliveries_vat"].as_str().unwrap_or("").to_string(),
+            v["corrections_vat"].as_str().unwrap_or("").to_string(),
+        )
+    };
+    let mut sm: Vec<_> = stored.iter().map(key).collect();
+    sm.sort();
+    let mut cm: Vec<_> = calcs.iter().filter(|c| c.in_month || c.corrections_vat != 0 || c.corrections_base != 0).map(|c| key(&calc_json(c))).collect();
+    cm.sort();
+    if sm != cm {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, format!("протоколът за марж за {month} не отразява актуалните продажби — изтрийте го и го създайте наново")));
+    }
+    Ok(())
+}
+
+#[derive(Deserialize, Default)]
+pub struct PrintQ {
+    month: Option<String>,
+    doc: Option<String>,
+    kind: Option<String>,
+}
+
+/// PDF: протокол по чл.90 ППЗДДС или отчет по чл.120, ал.1 ЗДДС.
+pub async fn print(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<PrintQ>) -> Result<axum::response::Response, ApiError> {
+    let company = active_or_one(&st, &auth_sub(&st, &headers)?).await?;
+    let month = q.month.unwrap_or_default();
+    month_bounds(&month)?;
+    let doc = q.doc.unwrap_or_else(|| "protocol".into());
+    let kind = q.kind.unwrap_or_else(|| "deliveries".into());
+    let rows = invoice_read::qry(
+        &st.db,
+        &format!("SELECT kind, data FROM margin_protocols WHERE company_id = {company} AND month = {} AND kind = {} AND status = 'created'", lit(&month), lit(&kind)),
+    )
+    .await?;
+    let Some(row) = rows.first() else {
+        return Err(api_err(StatusCode::NOT_FOUND, "няма издаден протокол за този месец"));
+    };
+    let data: Value = serde_json::from_str(&cell_str(row, 1)).unwrap_or(json!({}));
+    let empty = Vec::new();
+    let prs = data["rows"].as_array().unwrap_or(&empty);
+    let co = invoice_read::qry(&st.db, &format!("SELECT name, eik FROM companies WHERE id = {company}")).await?;
+    let (cname, ceik) = match co.first() {
+        Some(c) => (cell_str(c, 0), cell_str(c, 1)),
+        None => (String::new(), String::new()),
+    };
+    let mut blocks = vec![
+        crate::report::Block::Head(format!("{cname} · ЕИК {ceik}")),
+    ];
+    if doc == "report" {
+        blocks.push(crate::report::Block::Head(format!("Отчет по чл.120, ал.1 ЗДДС — {month}")));
+        let mut t = vec![vec!["Стока".into(), "К-во".into(), "Документ".into(), "Основа".into(), "Ставка".into(), "ДДС".into()]];
+        for r in prs {
+            let rate = if r["kind"].as_str() == Some("sale_export") { "0%" } else { "20%" };
+            t.push(vec![
+                r["name"].as_str().unwrap_or("").to_string(),
+                r["quantity"].as_str().unwrap_or("").to_string(),
+                r["docs"].as_array().map(|a| a.iter().filter_map(|x| x.as_str()).collect::<Vec<_>>().join(", ")).unwrap_or_default(),
+                r["base"].as_str().unwrap_or("").to_string(),
+                rate.into(),
+                r["vat"].as_str().unwrap_or("").to_string(),
+            ]);
+        }
+        blocks.push(crate::report::Block::Table(t));
+    } else {
+        let title = if kind == "corrections" {
+            format!("Протокол по чл.90 ППЗДДС — корекции на доставки от предходни периоди — {month}")
+        } else {
+            format!("Протокол по чл.90 ППЗДДС — {month}")
+        };
+        blocks.push(crate::report::Block::Head(title));
+        blocks.push(crate::report::Block::Line(format!("№ {}", data["number"].as_str().unwrap_or(""))));
+        let mut t = vec![vec!["Стока".into(), "Покупна цена".into(), "Продажна цена".into(), "Разлика".into(), "Основа".into(), "ДДС".into()]];
+        for r in prs {
+            t.push(vec![
+                r["name"].as_str().unwrap_or("").to_string(),
+                r["purchase_price"].as_str().unwrap_or("").to_string(),
+                r["sale_price"].as_str().unwrap_or("").to_string(),
+                r["margin"].as_str().unwrap_or("").to_string(),
+                if kind == "corrections" { r["corrections_base"].as_str().unwrap_or("").to_string() } else { r["deliveries_base"].as_str().unwrap_or("").to_string() },
+                if kind == "corrections" { r["corrections_vat"].as_str().unwrap_or("").to_string() } else { r["deliveries_vat"].as_str().unwrap_or("").to_string() },
+            ]);
+        }
+        blocks.push(crate::report::Block::Table(t));
+        blocks.push(crate::report::Block::Totals(vec![
+            vec!["Основа при 20%".into(), data["base20"].as_str().unwrap_or("0.00").to_string()],
+            vec!["ДДС при 20%".into(), data["vat20"].as_str().unwrap_or("0.00").to_string()],
+            vec!["Основа при 0% (чл.146)".into(), data["base0"].as_str().unwrap_or("0.00").to_string()],
+        ]));
+    }
+    let bytes = crate::report::pdf(&blocks)?;
+    let filename = format!("marj-{month}-{doc}-{kind}.pdf");
+    Ok(crate::print_sheet::attachment(bytes, "application/pdf", &filename))
 }

@@ -225,6 +225,8 @@ export const bgB = {
   "vat.margin.opening": "начално салдо",
   "vat.margin.deliveries": "Протокол чл.90 ППЗДДС",
   "vat.margin.corrections": "Протокол за корекции",
+  "vat.margin.pdf": "PDF протокол",
+  "vat.margin.report": "Отчет чл.120",
   "vat.year": "Година",
   "vat.month": "Месец",
   "vat.company": "Регистрирано лице",

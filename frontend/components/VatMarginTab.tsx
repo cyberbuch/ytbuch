@@ -5,7 +5,7 @@
 // създаването; при променени продажби протоколът се трие и създава наново.
 
 import { useCallback, useEffect, useState } from "react";
-import { api } from "../lib/api";
+import { api, API_BASE, getToken } from "../lib/api";
 import { useI18n } from "./I18nProvider";
 
 interface Row {
@@ -104,6 +104,19 @@ export function VatMarginTab() {
     }
   };
 
+  const openPdf = async (doc: string, kind: string) => {
+    setError("");
+    try {
+      const res = await fetch(`${API_BASE}/v1/vat/margin/print?month=${month}&doc=${doc}&kind=${kind}`, { headers: { Authorization: `Bearer ${getToken()}` } });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      window.open(url, "_blank");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   const deliveries = pv?.protocols.find((p) => p.kind === "deliveries");
   const corrections = pv?.protocols.find((p) => p.kind === "corrections");
 
@@ -180,11 +193,14 @@ export function VatMarginTab() {
             <p>
               <strong>{t("vat.margin.deliveries")}</strong> {deliveries.data.number} · {t("vat.margin.vat")}: {money(deliveries.total_vat)}
               {" · "}{t("vat.margin.base")}: {money(deliveries.data.base20)} / {money(deliveries.data.base0)} (0%)
+              {" "}<button type="button" className="btn btn-sm" onClick={() => void openPdf("protocol", "deliveries")}>{t("vat.margin.pdf")}</button>
+              {" "}<button type="button" className="btn btn-sm" onClick={() => void openPdf("report", "deliveries")}>{t("vat.margin.report")}</button>
             </p>
           )}
           {corrections && (
             <p>
               <strong>{t("vat.margin.corrections")}</strong> {corrections.data.number} · {t("vat.margin.vat")}: {money(corrections.total_vat)}
+              {" "}<button type="button" className="btn btn-sm" onClick={() => void openPdf("protocol", "corrections")}>{t("vat.margin.pdf")}</button>
             </p>
           )}
         </div>

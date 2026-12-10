@@ -151,6 +151,7 @@ pub async fn close(
             "month трябва да е 1–12",
         ));
     }
+    crate::vat_margin::closing_guard(&st.db, company, &format!("{year}-{month:02}")).await?;
     let notes = form::str_field(obj, "notes")?.unwrap_or_default();
     let closed_at = form::str_field(obj, "closed_at")?.unwrap_or_default();
     let rows = rows_for(&st.db, company, year).await?;

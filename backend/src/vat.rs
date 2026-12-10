@@ -579,6 +579,9 @@ pub async fn export(
     headers: HeaderMap,
     Query(q): Query<PeriodQ>,
 ) -> Result<Response, ApiError> {
+    let company = active_or_one(&st, &auth_sub(&st, &headers)?).await?;
+    let period = vat_fmt::parse_period(q.period.as_deref().unwrap_or("")).map_err(|_| period_err(q.period.as_deref().unwrap_or("")))?;
+    crate::vat_margin::closing_guard(&st.db, company, &period.iso).await?;
     let packed = pack(&st, &headers, q.period.as_deref().unwrap_or("")).await?;
     let kind = q.kind.unwrap_or_default();
     let resp = match kind.as_str() {
