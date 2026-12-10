@@ -159,7 +159,7 @@ pub async fn journal_show(
     let lines = st
         .db
         .query(&format!(
-            "SELECT id, account_id, direction, amount, vat_amount, account_number, account_name FROM journal_lines WHERE entry_id = {id} ORDER BY id"
+            "SELECT id, account_id, direction, amount, vat_amount, account_number, account_name, currency, fx_quantity, fx_rate FROM journal_lines WHERE entry_id = {id} ORDER BY id"
         ))
         .await
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -173,6 +173,9 @@ pub async fn journal_show(
             "vat_amount": cell_str(r, 4),
             "account_number": cell_str(r, 5),
             "account_name": cell_str(r, 6),
+            "currency": cell_str(r, 7),
+            "fx_quantity": cell_str(r, 8),
+            "fx_rate": cell_str(r, 9),
         }))
         .collect::<Vec<_>>());
     let stamps = crate::audit::stamps_for(&st.db, company, "journal").await?;
