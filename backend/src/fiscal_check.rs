@@ -733,6 +733,11 @@ async fn margin_protocol_guide_example() {
 
     let Json(created) = crate::vat_margin::create(State(f.st.clone()), f.headers.clone(), Json(json!({"month": "2031-01"}))).await.expect("протокол");
     assert_eq!(created["created"].as_array().unwrap().len(), 1);
+    // номерът идва от номерацията на протоколите (09), отделна от фактурите
+    let p1 = invoice_read::qry(&f.st.db, &format!("SELECT data FROM margin_protocols WHERE company_id = {} AND month = '2031-01'", f.company)).await.unwrap();
+    let d1: Value = serde_json::from_str(&db::cell_str(&p1[0], 0)).expect("data");
+    let n1 = d1["number"].as_str().expect("номер").to_string();
+    assert!(!n1.is_empty() && n1.chars().all(|c| c.is_ascii_digit()), "номер от серията на протоколите: {n1}");
     // контировка Дт 702 / Кт 4532 за 366.67
     let entries = invoice_read::qry(&f.st.db, &format!("SELECT id FROM journal_entries WHERE company_id = {} AND document_type = 'margin_protocol'", f.company)).await.unwrap();
     assert_eq!(entries.len(), 1);
@@ -799,9 +804,15 @@ async fn margin_protocol_guide_example() {
     assert_eq!(bg2["corrections_base"].as_str(), Some("-833.33"));
     let Json(c2) = crate::vat_margin::create(State(f.st.clone()), f.headers.clone(), Json(json!({"month": "2031-02"}))).await.expect("корекции");
     assert_eq!(c2["created"].as_array().unwrap().len(), 1);
-    let e2 = invoice_read::qry(&f.st.db, &format!("SELECT id FROM journal_entries WHERE company_id = {} AND document_type = 'margin_protocol' AND document_number = 'МПр-2031-02-К'", f.company)).await.unwrap();
+    let e2 = invoice_read::qry(&f.st.db, &format!("SELECT journal_entry_id, data FROM margin_protocols WHERE company_id = {} AND month = '2031-02' AND kind = 'corrections'", f.company)).await.unwrap();
     assert_eq!(e2.len(), 1);
-    let jl2 = invoice_read::qry(&f.st.db, &format!("SELECT account_number, direction, amount FROM journal_lines WHERE entry_id = {} ORDER BY id", db::cell_i32(&e2[0]))).await.unwrap();
+    let d2: Value = serde_json::from_str(&db::cell_str(&e2[0], 1)).expect("data корекции");
+    let n2 = d2["number"].as_str().expect("номер корекции").to_string();
+    assert!(n2.chars().all(|c| c.is_ascii_digit()) && n2.parse::<i64>().unwrap() > n1.parse::<i64>().unwrap(), "номерацията на протоколите расте: {n1} → {n2}");
+    let eid2 = db::cell_i32_at(&e2[0], 0);
+    let jn = invoice_read::qry(&f.st.db, &format!("SELECT document_number FROM journal_entries WHERE id = {eid2}")).await.unwrap();
+    assert_eq!(db::cell_str(&jn[0], 0), n2);
+    let jl2 = invoice_read::qry(&f.st.db, &format!("SELECT account_number, direction, amount FROM journal_lines WHERE entry_id = {eid2} ORDER BY id")).await.unwrap();
     assert_eq!(db::cell_str(&jl2[0], 0), "4532");
     assert_eq!(db::cell_str(&jl2[0], 1), "debit");
     assert_eq!(db::cell_str(&jl2[0], 2), "166.67");

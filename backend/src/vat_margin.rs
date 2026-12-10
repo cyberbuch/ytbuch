@@ -374,6 +374,26 @@ pub async fn show(State(st): State<AppState>, headers: HeaderMap, Query(q): Quer
     })))
 }
 
+/// Номер от номерацията на протоколите (09) — отделна от фактурите и
+/// известията. Издадените протоколи по маржа също се броят.
+async fn next_protocol_number(st: &AppState, company: i32) -> Result<String, ApiError> {
+    let mut n = crate::invoices::next_out(st, company, "09").await?;
+    let rows = invoice_read::qry(&st.db, &format!("SELECT data FROM margin_protocols WHERE company_id = {company}")).await?;
+    let mut used = Vec::new();
+    for r in &rows {
+        if let Ok(v) = serde_json::from_str::<Value>(&cell_str(r, 0)) {
+            if let Some(num) = v["number"].as_str() {
+                used.push(num.to_string());
+            }
+        }
+    }
+    while used.contains(&n) {
+        let v: i64 = n.trim().parse().unwrap_or(0);
+        n = format!("{:0>width$}", v + 1, width = n.len());
+    }
+    Ok(n)
+}
+
 async fn account_by_number(db: &Db, company: i32, number: &str) -> Result<i32, ApiError> {
     let rows = invoice_read::qry(db, &format!("SELECT id FROM accounts WHERE company_id = {company} AND number = {}", lit(number))).await?;
     if let Some(r) = rows.first() {
@@ -440,7 +460,7 @@ pub async fn create(State(st): State<AppState>, headers: HeaderMap, Json(body): 
                 sides.push(Side { account: acc702.clone(), direction: "credit", amount: dec::money(-v) });
             }
         }
-        let number = if kind == "deliveries" { format!("МПр-{month}") } else { format!("МПр-{month}-К") };
+        let number = next_protocol_number(&st, company).await?;
         let entry = if sides.is_empty() {
             0
         } else {
