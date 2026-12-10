@@ -39,6 +39,7 @@ pub(crate) struct Head {
     pub(crate) customs_duty: String,
     pub(crate) customs_vat: String,
     pub(crate) margin_kind: String,
+    pub(crate) oss: crate::oss_invoice::Mark,
 }
 
 fn opt_str(obj: &Map<String, Value>, key: &str, default: &str) -> Result<String, ApiError> {
@@ -224,6 +225,7 @@ fn head_from_create(obj: &Map<String, Value>) -> Result<(Head, Vec<NewLine>), Ap
         customs_statistical: opt_money(obj, "customs_statistical", "")?,
         customs_duty: opt_money(obj, "customs_duty", "")?,
         customs_vat: opt_money(obj, "customs_vat", "")?,
+        oss: crate::oss_invoice::from_obj(obj),
     };
     check_head(&head)?;
     let lines = match obj.get("lines") {
@@ -257,6 +259,7 @@ fn overlay(head: &mut Head, obj: &Map<String, Value>) -> Result<Option<Vec<NewLi
     if let Some(v) = flag_int(obj, "exclude_vat")? { head.exclude_vat = v; }
     if let Some(v) = form::str_field(obj, "vat_article")? { head.vat_article = v; }
     if let Some(v) = form::str_field(obj, "margin_kind")? { head.margin_kind = v; }
+    if obj.keys().any(|k| k.starts_with("oss_")) { head.oss = crate::oss_invoice::from_obj(obj); }
     if obj.contains_key("customs_statistical") {
         head.customs_statistical = opt_money(obj, "customs_statistical", "")?;
     }
@@ -330,6 +333,7 @@ fn head_of(inv: &Inv) -> Head {
         customs_duty: inv.customs_duty.clone(),
         customs_vat: inv.customs_vat.clone(),
         margin_kind: inv.margin_kind.clone(),
+        oss: crate::oss_invoice::Mark::default(),
     }
 }
 
@@ -350,6 +354,7 @@ fn extra_of(head: &Head, journal_id: i32) -> Extra {
         customs_duty: head.customs_duty.clone(),
         customs_vat: head.customs_vat.clone(),
         margin_kind: head.margin_kind.clone(),
+        oss: head.oss.clone(),
     }
 }
 
@@ -512,6 +517,7 @@ pub async fn create(
     let company = active_or_one(&st, &sub).await?;
     let obj = form::object(&body)?;
     let (mut head, lines) = head_from_create(obj)?;
+    crate::oss_invoice::check(crate::oss::enabled(&st.db, company).await, &head.direction, &head.oss, Some(&lines))?;
     if head.number.is_empty() {
         head.number = next_out(&st, company, &head.document_type).await?;
     }
@@ -555,7 +561,9 @@ pub async fn update(
     let inv = invoice_read::load(&st.db, id).await?;
     let obj = form::object(&body)?;
     let mut head = head_of(&inv);
+    head.oss = crate::oss_invoice::load(&st.db, id).await?;
     let lines = overlay(&mut head, obj)?;
+    crate::oss_invoice::check(crate::oss::enabled(&st.db, company).await, &head.direction, &head.oss, lines.as_deref())?;
     if (head.direction == "out" || head.document_type == "09") && head.number.is_empty() {
         head.number = next_out(&st, company, &head.document_type).await?;
     }

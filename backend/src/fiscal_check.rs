@@ -33,7 +33,7 @@ const CP_NAME: &str = "Тест Фискален К";
 const PROD_CODE: &str = "TST-FISCAL";
 const BUY_NO: &str = "T-FISCAL-BUY";
 const SELL_NO: &str = "T-FISCAL-SELL";
-const MARK_NOS: &[&str] = &[BUY_NO, SELL_NO, "T-GA-BUY", "T-GA-SELL", "T-GB-BUY", "T-GB-SELL", "T-MAT-AUTO-BUY", "T-MAT-SELL-BUY", "T-MAT-SELL-OUT", "T-MARG-BUY", "T-MARG-SELL", "T-MARG-EXP-BUY", "T-MARG-EXP-SELL", "T-MARG-LOSS-BUY", "T-MARG-LOSS-SELL", "T-MARG-CN", "T-MARG-117", "T-MARG-117-P"];
+const MARK_NOS: &[&str] = &[BUY_NO, SELL_NO, "T-GA-BUY", "T-GA-SELL", "T-GB-BUY", "T-GB-SELL", "T-MAT-AUTO-BUY", "T-MAT-SELL-BUY", "T-MAT-SELL-OUT", "T-MARG-BUY", "T-MARG-SELL", "T-MARG-EXP-BUY", "T-MARG-EXP-SELL", "T-MARG-LOSS-BUY", "T-MARG-LOSS-SELL", "T-MARG-CN", "T-MARG-117", "T-MARG-117-P", "T-OSS-SELL", "T-OSS-CN"];
 const MARK_CODES: &[&str] = &[PROD_CODE, "TST-GOODS-A", "TST-GOODS-B", "TST-MAT-AUTO", "TST-MAT-SELL"];
 
 /// `next_id` е MAX(id)+1 — паралелните тестове биха разменили id-тата.
@@ -192,6 +192,7 @@ async fn purge(st: &AppState) {
                 let _ = invoice_read::wipe_journal(&st.db, entry_id).await;
             }
             let _ = invoice_read::wipe_invoice(&st.db, id).await;
+            let _ = invoice_read::exe(&st.db, &format!("DELETE FROM invoice_oss WHERE id = {id}")).await;
             let _ = invoice_read::exe(
                 &st.db,
                 &format!("DELETE FROM audit_logs WHERE entity_type = 'invoice' AND entity_id = {id}"),
@@ -263,6 +264,14 @@ async fn purge(st: &AppState) {
             let _ = invoice_read::wipe_journal(&st.db, eid).await;
         }
         let _ = invoice_read::exe(&st.db, &format!("DELETE FROM margin_protocols WHERE company_id = {company}")).await;
+        let od = invoice_read::qry(&st.db, &format!("SELECT id, journal_entry_id FROM oss_declarations WHERE company_id = {company}")).await.unwrap_or_default();
+        for r in &od {
+            let eid = db::cell_i32_at(r, 1);
+            if eid > 0 {
+                let _ = invoice_read::wipe_journal(&st.db, eid).await;
+            }
+            let _ = invoice_read::exe(&st.db, &format!("DELETE FROM oss_declarations WHERE id = {}", db::cell_i32_at(r, 0))).await;
+        }
         let oss = invoice_read::qry(&st.db, &format!("SELECT id FROM oss_reports WHERE company_id = {company}")).await.unwrap_or_default();
         for r in &oss {
             let oid = db::cell_i32(r);
@@ -1140,6 +1149,122 @@ async fn oss_report_validation_blocks() {
     let err = crate::oss_reports::confirm(State(f.st.clone()), f.headers.clone(), axum::extract::Path(id)).await.expect_err("блок");
     assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
     let _ = crate::oss_reports::remove(State(f.st.clone()), f.headers.clone(), axum::extract::Path(id)).await;
+    oss_restore(&f, &original).await;
+    purge(&f.st).await;
+}
+
+/// OSS деклариране: вид 81 без контировка, колона 23 → клетка 18, заключване
+/// на отчетите за месеца и чакане на приключването.
+#[tokio::test]
+async fn oss_declaration_register_and_lock() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let original = oss_reset(&f).await;
+    oss_on(&f).await;
+    let (_, Json(rep)) = crate::oss_reports::create(State(f.st.clone()), f.headers.clone(), Json(json!({
+        "report_date": "2031-10-15",
+        "lines": [{"account_number": "702", "country": "DE", "gross": "119.00", "rate": "19", "currency": "EUR"}],
+    }))).await.expect("чернова");
+    let rid = rep["id"].as_i64().expect("id") as i32;
+    crate::oss_reports::confirm(State(f.st.clone()), f.headers.clone(), axum::extract::Path(rid)).await.expect("отчет");
+    let Json(before) = crate::oss_decl::index(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::oss_decl::MonthQ { month: Some("2031-10".into()) })).await.expect("състояние");
+    assert_eq!(before["expected_base"].as_str(), Some("100.00"));
+    assert!(before["declaration"].is_null());
+    assert_eq!(before["matches"].as_bool(), Some(false));
+    let err = crate::periods::close(State(f.st.clone()), f.headers.clone(), Json(json!({"year": 2031, "month": 10}))).await.expect_err("недекларирано");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    let Json(decl) = crate::oss_decl::create(State(f.st.clone()), f.headers.clone(), Json(json!({"month": "2031-10"}))).await.expect("деклариране");
+    assert_eq!(decl["matches"].as_bool(), Some(true));
+    assert_eq!(decl["declared_base"].as_str(), Some("100.00"));
+    let d = &decl["declaration"];
+    let number = d["number"].as_str().expect("номер").to_string();
+    assert!(!number.is_empty() && number.chars().all(|c| c.is_ascii_digit()), "номер от серията: {number}");
+    let eid = d["journal_entry_id"].as_i64().expect("документ") as i32;
+    let jl = invoice_read::qry(&f.st.db, &format!("SELECT id FROM journal_lines WHERE entry_id = {eid}")).await.unwrap();
+    assert!(jl.is_empty(), "декларирането е без счетоводна статия");
+    let Json(reg) = crate::vat::registers(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat::PeriodQ { period: Some("2031-10".into()), kind: None })).await.expect("дневници");
+    assert_eq!(reg["cells"]["01-23"].as_str(), Some("100.00"));
+    assert_eq!(reg["cells"]["01-18"].as_str(), Some("100.00"));
+    assert_eq!(reg["cells"]["01-11"].as_str(), Some("0.00"));
+    assert_eq!(reg["cells"]["01-20"].as_str(), Some("0.00"));
+    let row = reg["sales"].as_array().unwrap().iter().find(|l| l["document_type"].as_str() == Some("81")).expect("ред 81");
+    assert_eq!(row["base_oss"].as_str(), Some("100.00"));
+    assert_eq!(row["counterpart_name"].as_str(), Some("Население"));
+    // заключване: отчетите за месеца не се пипат
+    let err = crate::oss_reports::create(State(f.st.clone()), f.headers.clone(), Json(json!({"report_date": "2031-10-20", "lines": [{"country": "DE", "gross": "119.00", "rate": "19"}]}))).await.expect_err("заключен месец");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    let err = crate::oss_reports::remove(State(f.st.clone()), f.headers.clone(), axum::extract::Path(rid)).await.expect_err("заключен отчет");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    // приключването минава, след като е декларирано и съвпада
+    crate::periods::close(State(f.st.clone()), f.headers.clone(), Json(json!({"year": 2031, "month": 10}))).await.expect("приключване");
+    crate::periods::reopen(State(f.st.clone()), f.headers.clone(), Json(json!({"year": 2031, "month": 10}))).await.expect("отваряне");
+    // изтриването на декларирането отключва отчетите
+    let Json(after) = crate::oss_decl::remove(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::oss_decl::MonthQ { month: Some("2031-10".into()) })).await.expect("изтриване");
+    assert!(after["declaration"].is_null());
+    let left = invoice_read::qry(&f.st.db, &format!("SELECT id FROM journal_entries WHERE id = {eid}")).await.unwrap();
+    assert!(left.is_empty());
+    let (_, Json(rep2)) = crate::oss_reports::create(State(f.st.clone()), f.headers.clone(), Json(json!({"report_date": "2031-10-20", "lines": [{"country": "DE", "gross": "119.00", "rate": "19"}]}))).await.expect("отключен месец");
+    let rid2 = rep2["id"].as_i64().expect("id2") as i32;
+    let _ = crate::oss_reports::remove(State(f.st.clone()), f.headers.clone(), axum::extract::Path(rid2)).await;
+    let _ = crate::oss_reports::remove(State(f.st.clone()), f.headers.clone(), axum::extract::Path(rid)).await;
+    oss_restore(&f, &original).await;
+    purge(&f.st).await;
+}
+
+/// OSS фактура: ДДС по 4534, не влиза отделно в дневника, а се декларира с 81.
+/// Кредитното известие е с минус и коригира тримесечието.
+#[tokio::test]
+async fn oss_invoice_posts_and_declares() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let original = oss_reset(&f).await;
+    oss_on(&f).await;
+    let sell_body = json!({
+        "direction": "out", "document_type": "01", "number": "T-OSS-SELL",
+        "issue_date": "2031-11-10", "due_date": "2031-11-10", "accounting_month": "2031-11",
+        "counterpart_id": f.counterpart,
+        "oss_country": "DE", "oss_supply_kind": "goods", "oss_rate_kind": "standard",
+        "lines": [{"product_id": f.product, "quantity": "1", "unit_price": "100.00", "vat_rate": "19", "net_amount": "100.00", "vat_amount": "19.00", "total_amount": "119.00"}],
+    });
+    let (code, Json(sv)) = invoices::create(State(f.st.clone()), f.headers.clone(), Json(sell_body)).await.expect("OSS фактура");
+    assert_eq!(code, axum::http::StatusCode::CREATED);
+    let sid = sv["id"].as_i64().expect("id") as i32;
+    assert_eq!(sv["oss_country"].as_str(), Some("DE"));
+    invoice_post::post_one(&f.st, f.company, sid).await.expect("пост");
+    let jl = journal_cents(&f, sid).await;
+    assert!(jl.contains(&("411".to_string(), "debit".to_string(), 11900)), "{jl:?}");
+    assert!(jl.contains(&("4534".to_string(), "credit".to_string(), 1900)), "{jl:?}");
+    assert!(!jl.iter().any(|(n, _, _)| n == "4532"), "чуждото ДДС не е по 4532: {jl:?}");
+    let Json(reg) = crate::vat::registers(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat::PeriodQ { period: Some("2031-11".into()), kind: None })).await.expect("дневници");
+    assert!(reg["sales"].as_array().unwrap().iter().all(|l| l["document_number"].as_str() != Some("T-OSS-SELL")), "фактурата не влиза отделно");
+    assert_eq!(reg["cells"]["01-11"].as_str(), Some("0.00"));
+    let Json(d0) = crate::oss_decl::index(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::oss_decl::MonthQ { month: Some("2031-11".into()) })).await.expect("състояние");
+    assert_eq!(d0["expected_base"].as_str(), Some("100.00"));
+    crate::oss_decl::create(State(f.st.clone()), f.headers.clone(), Json(json!({"month": "2031-11"}))).await.expect("деклариране");
+    let Json(reg2) = crate::vat::registers(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat::PeriodQ { period: Some("2031-11".into()), kind: None })).await.expect("дневници 2");
+    assert_eq!(reg2["cells"]["01-23"].as_str(), Some("100.00"));
+    assert_eq!(reg2["cells"]["01-18"].as_str(), Some("100.00"));
+    // кредитното известие се въвежда с плюс, но се записва с минус (сторно)
+    let bad = json!({
+        "direction": "out", "document_type": "03", "number": "T-OSS-CN",
+        "issue_date": "2031-12-05", "due_date": "2031-12-05", "accounting_month": "2031-12",
+        "counterpart_id": f.counterpart, "original_invoice_id": sid,
+        "oss_country": "DE", "oss_quarter": "2031-Q4",
+        "lines": [{"product_id": f.product, "quantity": "0", "unit_price": "50.00", "vat_rate": "19", "net_amount": "50.00", "vat_amount": "9.50", "total_amount": "59.50"}],
+    });
+    let (cc, Json(cv)) = invoices::create(State(f.st.clone()), f.headers.clone(), Json(bad)).await.expect("кредитно");
+    assert_eq!(cc, axum::http::StatusCode::CREATED);
+    assert_eq!(cv["lines"][0]["net_amount"].as_str(), Some("-50.00"), "червено сторно");
+    let cid = cv["id"].as_i64().expect("id") as i32;
+    assert_eq!(cv["oss_quarter"].as_str(), Some("2031-Q4"));
+    invoice_post::post_one(&f.st, f.company, cid).await.expect("пост известие");
+    let Json(d1) = crate::oss_decl::index(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::oss_decl::MonthQ { month: Some("2031-11".into()) })).await.expect("състояние 2");
+    assert_eq!(d1["expected_base"].as_str(), Some("100.00"), "известието е в своя месец");
+    let Json(d2) = crate::oss_decl::index(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::oss_decl::MonthQ { month: Some("2031-12".into()) })).await.expect("състояние 3");
+    assert_eq!(d2["expected_base"].as_str(), Some("-50.00"));
+    let _ = crate::oss_decl::remove(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::oss_decl::MonthQ { month: Some("2031-11".into()) })).await;
+    let _ = invoice_post::unpost_one(&f.st, f.company, cid).await;
+    let _ = invoice_post::unpost_one(&f.st, f.company, sid).await;
     oss_restore(&f, &original).await;
     purge(&f.st).await;
 }

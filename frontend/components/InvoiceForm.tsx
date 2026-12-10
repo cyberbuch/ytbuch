@@ -66,6 +66,13 @@ export function InvoiceForm({ mode, invoiceId }: Props) {
   const [pricesIncludeVat, setPricesIncludeVat] = useState(false);
   const [excludeVat, setExcludeVat] = useState(false);
   const [vatArticle, setVatArticle] = useState("чл. 117");
+  const [marginKind, setMarginKind] = useState("");
+  const [ossCountry, setOssCountry] = useState("");
+  const [ossSupply, setOssSupply] = useState("goods");
+  const [ossRateKind, setOssRateKind] = useState("standard");
+  const [ossQuarter, setOssQuarter] = useState("");
+  const [ossEnabled, setOssEnabled] = useState(false);
+  const [ossCountries, setOssCountries] = useState<{ code: string; name: string; currency: string; standard: string; reduced: string; goods_only: boolean }[]>([]);
   const [customsStatistical, setCustomsStatistical] = useState("");
   const [customsDuty, setCustomsDuty] = useState("");
   const [customsVat, setCustomsVat] = useState("");
@@ -152,6 +159,26 @@ export function InvoiceForm({ mode, invoiceId }: Props) {
   }, [loadLookups]);
 
   useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const st = await api.get<{ enabled: boolean }>("/v1/oss/status");
+        if (cancelled) return;
+        setOssEnabled(st.enabled);
+        if (st.enabled) {
+          const c = await api.get<{ items: { code: string; name: string; currency: string; standard: string; reduced: string; goods_only: boolean }[] }>("/v1/oss/countries");
+          if (!cancelled) setOssCountries(c.items);
+        }
+      } catch {
+        if (!cancelled) setOssEnabled(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     if (!docTypesFor(direction).includes(documentType)) {
       setDocumentType("01");
     }
@@ -191,6 +218,11 @@ export function InvoiceForm({ mode, invoiceId }: Props) {
         );
         setExcludeVat(Number(inv.exclude_vat || 0) === 1);
         setVatArticle(inv.vat_article || "чл. 117");
+        setMarginKind(inv.margin_kind || "");
+        setOssCountry(inv.oss_country || "");
+        setOssSupply(inv.oss_supply_kind || "goods");
+        setOssRateKind(inv.oss_rate_kind || "standard");
+        setOssQuarter(inv.oss_quarter || "");
         setCustomsStatistical(inv.customs_statistical || "");
         setCustomsDuty(inv.customs_duty || "");
         setCustomsVat(inv.customs_vat || "");
@@ -369,6 +401,11 @@ export function InvoiceForm({ mode, invoiceId }: Props) {
           ? 1
           : 0,
       vat_article: documentType === "09" ? vatArticle : "",
+      margin_kind: marginKind,
+      oss_country: ossCountry,
+      oss_supply_kind: ossCountry ? ossSupply : "",
+      oss_rate_kind: ossCountry ? ossRateKind : "",
+      oss_quarter: ossCountry ? ossQuarter : "",
       customs_statistical: documentType === "07" ? customsStatistical : "",
       customs_duty: documentType === "07" ? customsDuty : "",
       customs_vat: documentType === "07" ? customsVat : "",
@@ -492,6 +529,64 @@ export function InvoiceForm({ mode, invoiceId }: Props) {
         setItemQuery={setItemQuery}
         units={units}
       />
+      <section className="card invoice-section">
+        <h2 className="invoice-section-title">{t("invoices.vat_operation")}</h2>
+        <div className="form-grid">
+          <div className="field">
+            <label className="label">{t("invoices.margin_kind")}</label>
+            <select className="select" value={marginKind} onChange={(e) => setMarginKind(e.target.value)}>
+              <option value="">{t("invoices.margin_none")}</option>
+              {direction === "in" ? (
+                <>
+                  <option value="purchase_no_doc">{t("invoices.margin_purchase_no_doc")}</option>
+                  <option value="purchase_invoice">{t("invoices.margin_purchase_invoice")}</option>
+                </>
+              ) : (
+                <>
+                  <option value="sale">{t("invoices.margin_sale")}</option>
+                  <option value="sale_export">{t("invoices.margin_sale_export")}</option>
+                </>
+              )}
+            </select>
+          </div>
+          {ossEnabled && direction === "out" && (
+            <>
+              <div className="field">
+                <label className="label">{t("invoices.oss_country")}</label>
+                <select className="select" value={ossCountry} onChange={(e) => setOssCountry(e.target.value)}>
+                  <option value="">{t("invoices.oss_none")}</option>
+                  {ossCountries.map((c) => (
+                    <option key={c.code} value={c.code}>{c.code} — {c.name}</option>
+                  ))}
+                </select>
+              </div>
+              {ossCountry && (
+                <>
+                  <div className="field">
+                    <label className="label">{t("oss.supply")}</label>
+                    <select className="select" value={ossSupply} onChange={(e) => setOssSupply(e.target.value)}>
+                      <option value="goods">{t("oss.goods")}</option>
+                      <option value="services">{t("oss.services")}</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label className="label">{t("oss.rate_kind")}</label>
+                    <select className="select" value={ossRateKind} onChange={(e) => setOssRateKind(e.target.value)}>
+                      <option value="standard">{t("oss.standard")}</option>
+                      <option value="reduced">{t("oss.reduced")}</option>
+                    </select>
+                  </div>
+                  <div className="field">
+                    <label className="label">{t("invoices.oss_quarter")}</label>
+                    <input className="input" placeholder="2026-Q3" value={ossQuarter} onChange={(e) => setOssQuarter(e.target.value)} />
+                  </div>
+                </>
+              )}
+            </>
+          )}
+        </div>
+        <p className="muted" style={{ fontSize: 12 }}>{t("invoices.vat_operation_hint")}</p>
+      </section>
       <section className="card invoice-section">
         <h2 className="invoice-section-title">{t("invoices.totals_section")}</h2>
         <div className="form-grid">

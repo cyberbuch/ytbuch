@@ -110,6 +110,8 @@ mod journal_files;
 mod oss;
 mod oss_rates;
 mod oss_reports;
+mod oss_decl;
+mod oss_invoice;
 
 #[cfg(test)]
 mod fiscal_check;
@@ -391,6 +393,7 @@ async fn main() {
         .route("/v1/vat/margin/print", get(vat_margin::print))
         .route("/v1/oss/status", get(oss::status))
         .route("/v1/oss/countries", get(oss_reports::countries))
+        .route("/v1/oss/declarations", get(oss_decl::index).post(oss_decl::create).delete(oss_decl::remove))
         .route("/v1/oss/reports", get(oss_reports::index).post(oss_reports::create))
         .route("/v1/oss/reports/{id}", get(oss_reports::show).patch(oss_reports::update).delete(oss_reports::remove))
         .route("/v1/oss/reports/{id}/preview", get(oss_reports::preview))

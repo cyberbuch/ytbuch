@@ -213,6 +213,11 @@ async fn overlay(st: &AppState, company: i32, ln: &mut Line, inv_id: i32) -> Res
         ln.reset_amounts();
         return Ok(());
     }
+    if crate::oss_invoice::load(&st.db, inv_id).await?.is_oss() {
+        ln.oss_excluded = true;
+        ln.reset_amounts();
+        return Ok(());
+    }
     let lines = invoice_read::qry(
         &st.db,
         &format!(
@@ -271,6 +276,18 @@ async fn one_line(st: &AppState, company: i32, row: &Row, kind: &str) -> Result<
     ln.doc_date = dd;
     ln.cp_name = cell_str(row, 9);
     ln.goods = cell_str(row, 6);
+    if cell_str(row, 3) == crate::oss_decl::DOC_TYPE {
+        if let Some(m) = crate::oss_decl::register_line(&st.db, company, id).await? {
+            let mut ol = Line::empty("sales");
+            ol.doc_type = "81".into();
+            ol.doc_no = m["number"].as_str().unwrap_or("").to_string();
+            ol.doc_date = ln.doc_date.clone();
+            ol.cp_name = ln.cp_name.clone();
+            ol.goods = "OSS продажби — отчет по чл.119, ал.5 ЗДДС".into();
+            ol.add_oss(m["base"].as_i64().unwrap_or(0));
+            return Ok(ol);
+        }
+    }
     if cell_str(row, 3) == "margin_protocol" {
         if let Some(m) = crate::vat_margin::register_line(&st.db, company, id).await? {
             let mut ml = Line::empty("sales");
@@ -461,7 +478,7 @@ async fn collect(st: &AppState, company_id: i32, period: &vat_fmt::Period) -> Re
         }
         let ln = one_line(st, company_id, row, &vt).await?;
         let id = cell_i32_at(row, 0);
-        if ln.margin_excluded {
+        if ln.margin_excluded || ln.oss_excluded {
             continue;
         }
         if vt == "purchase" {
@@ -582,6 +599,7 @@ pub async fn export(
     let company = active_or_one(&st, &auth_sub(&st, &headers)?).await?;
     let period = vat_fmt::parse_period(q.period.as_deref().unwrap_or("")).map_err(|_| period_err(q.period.as_deref().unwrap_or("")))?;
     crate::vat_margin::closing_guard(&st.db, company, &period.iso).await?;
+    crate::oss_decl::closing_guard(&st.db, company, &period.iso).await?;
     let packed = pack(&st, &headers, q.period.as_deref().unwrap_or("")).await?;
     let kind = q.kind.unwrap_or_default();
     let resp = match kind.as_str() {

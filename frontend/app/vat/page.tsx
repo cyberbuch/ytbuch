@@ -34,6 +34,7 @@ interface VatRow {
   base_9: string;
   vat_9: string;
   base_vod: string;
+  base_oss: string;
   base_exempt: string;
   base_amount: string;
   vat_amount: string;
@@ -428,6 +429,7 @@ function VatInner() {
                             <th className="num">{t("vat.col_base9")}</th>
                             <th className="num">{t("vat.col_vat9")}</th>
                             <th className="num">{t("vat.col_vod")}</th>
+                            <th className="num">{t("vat.col_oss")}</th>
                             <th className="num">{t("vat.col_exempt")}</th>
                           </tr>
                         </thead>
@@ -448,6 +450,7 @@ function VatInner() {
                               <td className="num">{money(r.base_9)}</td>
                               <td className="num">{money(r.vat_9)}</td>
                               <td className="num">{money(r.base_vod)}</td>
+                              <td className="num">{money(r.base_oss)}</td>
                               <td className="num">{money(r.base_exempt)}</td>
                             </tr>
                           ))}
@@ -462,6 +465,7 @@ function VatInner() {
                             <td className="num">{money(String(sumField(data.sales, "base_9")))}</td>
                             <td className="num">{money(String(sumField(data.sales, "vat_9")))}</td>
                             <td className="num">{money(String(sumField(data.sales, "base_vod")))}</td>
+                            <td className="num">{money(String(sumField(data.sales, "base_oss")))}</td>
                             <td className="num">{money(String(sumField(data.sales, "base_exempt")))}</td>
                           </tr>
                         </tfoot>

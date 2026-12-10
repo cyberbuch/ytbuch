@@ -444,8 +444,28 @@ pub async fn steps(
     let (wo_id, wo_no) = writeoff.unwrap_or((0, String::new()));
     let (cl_id, cl_no) = closing.unwrap_or((0, String::new()));
     let unissued = crate::vat_margin::unissued_117(&st.db, company, &period).await?;
+    let oss_st = crate::oss_decl::month_status(&st.db, company, &period).await?;
+    let oss_on = oss_st["enabled"].as_bool().unwrap_or(false);
+    let oss_drafts = oss_st["drafts"].as_i64().unwrap_or(0);
+    let oss_expected = dec::or0(oss_st["expected_base"].as_str().unwrap_or("0"));
+    let oss_decl = &oss_st["declaration"];
+    let oss_done = !oss_on || (oss_drafts == 0 && (oss_expected == 0 || oss_st["matches"].as_bool().unwrap_or(false)));
+    let oss_note = if !oss_on {
+        "без OSS режим"
+    } else if oss_drafts > 0 {
+        "има незавършени чернови"
+    } else if oss_expected == 0 {
+        "няма OSS доставки"
+    } else if oss_st["matches"].as_bool().unwrap_or(false) {
+        "декларирано в дневника"
+    } else {
+        "не е декларирано или не съвпада"
+    };
+    let oss_eid = oss_decl["journal_entry_id"].as_i64().unwrap_or(0) as i32;
+    let oss_no = oss_decl["number"].as_str().unwrap_or("").to_string();
     let steps = json!([
         step(1, "protocols117", unissued == 0, 0, String::new(), ""),
+        step(2, "oss", oss_done, oss_eid, oss_no, oss_note),
         step(3, "depreciation", dep_id > 0, dep_id, dep_no, ""),
         step(4, "future", true, 0, String::new(), "няма операции за бъдещи периоди"),
         step(6, "production", mfg_done, mfg_id, String::new(), if mfg_status == "skipped" { "без производство" } else { mfg_status.as_str() }),

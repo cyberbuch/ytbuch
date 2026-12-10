@@ -142,6 +142,7 @@ export const bgA = {
   "mfg.monthly.none": "Няма запис за този месец — създайте чернова или маркирайте „без производство“.",
   "closing.steps_title": "Месечно приключване — стъпки",
   "closing.step": "Стъпка",
+  "closing.step.oss": "OSS отчети и деклариране",
   "closing.step.protocols117": "Протоколи по чл.117 от ЗДДС",
   "closing.unissued117": "Неиздадени чл.117",
   "closing.step.depreciation": "Амортизации",

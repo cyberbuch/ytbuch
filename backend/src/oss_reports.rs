@@ -462,6 +462,7 @@ pub async fn create(State(st): State<AppState>, headers: HeaderMap, Json(body): 
     if !date_ok(&report_date) {
         return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "report_date трябва да е YYYY-MM-DD"));
     }
+    crate::oss_decl::assert_unlocked(&st.db, company, &posting::month_of(&report_date)).await?;
     let (lines, _) = parse_lines(&st.db, &lines_arg(obj), &report_date, false).await?;
     let cp = match form::i32_field(obj, "counterpart_id")? {
         Some(v) if v > 0 => v,
@@ -503,6 +504,7 @@ pub async fn update(State(st): State<AppState>, headers: HeaderMap, Path(id): Pa
     if rep["status"].as_str() != Some("draft") {
         return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "създаден OSS отчет не се редактира — изтрийте го и го създайте наново"));
     }
+    crate::oss_decl::assert_unlocked(&st.db, company, rep["vat_period"].as_str().unwrap_or("")).await?;
     let obj = form::object(&body)?;
     let report_date = match form::str_field(obj, "report_date")? {
         Some(d) if !d.trim().is_empty() => d.trim().to_string(),
@@ -556,6 +558,7 @@ pub async fn confirm(State(st): State<AppState>, headers: HeaderMap, Path(id): P
     if rep["status"].as_str() == Some("created") {
         return Err(api_err(StatusCode::CONFLICT, "OSS отчетът вече е създаден"));
     }
+    crate::oss_decl::assert_unlocked(&st.db, company, rep["vat_period"].as_str().unwrap_or("")).await?;
     let date = rep["report_date"].as_str().unwrap_or("").to_string();
     let lines = lines_of(&st.db, id).await?;
     let rows: Vec<Value> = lines.iter().map(line_json).collect();
@@ -608,7 +611,8 @@ pub async fn confirm(State(st): State<AppState>, headers: HeaderMap, Path(id): P
 
 pub async fn remove(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<i32>) -> Result<StatusCode, ApiError> {
     let company = active_or_one(&st, &auth_sub(&st, &headers)?).await?;
-    load(&st, company, id).await?;
+    let rep = load(&st, company, id).await?;
+    crate::oss_decl::assert_unlocked(&st.db, company, rep["vat_period"].as_str().unwrap_or("")).await?;
     stock_journal::wipe_doc(&st.db, company, DOC_TYPE, id).await?;
     invoice_read::exe(&st.db, &format!("DELETE FROM oss_report_lines WHERE report_id = {id}")).await?;
     invoice_read::exe(&st.db, &format!("DELETE FROM oss_reports WHERE id = {id} AND company_id = {company}")).await?;
@@ -621,6 +625,7 @@ pub async fn copy(State(st): State<AppState>, headers: HeaderMap, Path(id): Path
     let rep = load(&st, company, id).await?;
     let lines = lines_of(&st.db, id).await?;
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    crate::oss_decl::assert_unlocked(&st.db, company, &posting::month_of(&today)).await?;
     let nid = invoice_read::nid(&st.db, "oss_reports").await?;
     let number = next_number(&st.db, company, &today).await?;
     let now = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();

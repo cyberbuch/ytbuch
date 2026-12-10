@@ -41,6 +41,8 @@ pub struct Line {
     pub s_ex: i64,
     pub s_tri: i64,
     pub margin_excluded: bool,
+    /// OSS фактурите не влизат отделно в дневника — декларират се с вид 81.
+    pub oss_excluded: bool,
 }
 
 impl Line {
@@ -59,6 +61,7 @@ impl Line {
             s_vopv: 0, s_pers: 0, s_b9: 0, s_v9: 0, s_ch3: 0, s_vod: 0,
             s_art: 0, s_svc: 0, s_69: 0, s_ex: 0, s_tri: 0,
             margin_excluded: false,
+            oss_excluded: false,
         }
     }
 
@@ -123,6 +126,13 @@ impl Line {
         self.s_tv += vat;
         self.s_b20 += base;
         self.s_v20 += vat;
+    }
+
+    /// OSS продажби (вид 81): основата отива в колона 23 и оттам в клетка 18.
+    /// Чуждото ДДС не се начислява в българската декларация.
+    pub fn add_oss(&mut self, base: i64) {
+        self.s_tb += base;
+        self.s_pers += base;
     }
 
     pub fn add_purch(&mut self, base: i64, vat: i64) {
@@ -191,6 +201,7 @@ impl Line {
             "base_vod": money(self.s_vod),
             "base_art": money(self.s_art),
             "base_services": money(self.s_svc),
+            "base_oss": money(self.s_pers),
             "base_exempt": money(self.s_ex),
             "base_amount": money(base),
             "vat_amount": money(vat),
@@ -248,7 +259,7 @@ impl Cells {
             self.s15 += ln.s_vod;
             self.s16 += ln.s_art;
             self.s17 += ln.s_svc;
-            self.s18 += ln.s_69 + ln.s_tri;
+            self.s18 += ln.s_69 + ln.s_tri + ln.s_pers;
             self.s19 += ln.s_ex;
             return;
         }

@@ -71,6 +71,16 @@ interface Group {
   gross_eur: string;
 }
 
+interface Declaration {
+  month: string;
+  enabled: boolean;
+  expected_base: string;
+  drafts: number;
+  declaration: { id: number; number: string; journal_entry_id: number; total_base: string } | null;
+  declared_base: string;
+  matches: boolean;
+}
+
 interface Preview {
   errors: { line: number; message: string }[];
   summary: {
@@ -125,18 +135,21 @@ export default function OssPage() {
   const [otherDate, setOtherDate] = useState("");
   const [otherPeriod, setOtherPeriod] = useState("");
   const [pv, setPv] = useState<Preview | null>(null);
+  const [decl, setDecl] = useState<Declaration | null>(null);
 
   const load = useCallback(async (m: string) => {
     setError("");
     try {
-      const [s, c, r] = await Promise.all([
+      const [s, c, r, d] = await Promise.all([
         api.get<Status>("/v1/oss/status"),
         api.get<{ items: Country[] }>("/v1/oss/countries"),
         api.get<{ items: Report[] }>(`/v1/oss/reports?month=${m}`),
+        api.get<Declaration>(`/v1/oss/declarations?month=${m}`),
       ]);
       setStatus(s);
       setCountries(c.items);
       setItems(r.items);
+      setDecl(d);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -342,6 +355,33 @@ export default function OssPage() {
             </table>
           </div>
         </div>
+
+        {decl && decl.enabled && (
+          <div className="card content" style={{ marginTop: 16 }}>
+            <h3 className="section-title">{t("oss.declaration_title")}</h3>
+            <p>
+              {t("oss.expected")}: <strong>{decl.expected_base}</strong> EUR
+              {decl.declaration && (
+                <>
+                  {" · "}{t("oss.declared")}: <strong>{decl.declared_base}</strong> EUR · {decl.declaration.number}{" "}
+                  <span className={decl.matches ? "badge badge-success" : "badge badge-danger"}>
+                    {decl.matches ? `✓ ${t("oss.matches")}` : `⚠ ${t("oss.mismatch")}`}
+                  </span>
+                </>
+              )}
+              {decl.drafts > 0 && <span className="error-text"> · {t("oss.has_drafts")}: {decl.drafts}</span>}
+            </p>
+            <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+              <button type="button" className="btn btn-primary" disabled={busy || !!decl.declaration || decl.drafts > 0} onClick={() => void act(() => api.post("/v1/oss/declarations", { month }))}>
+                {t("oss.declare")}
+              </button>
+              <button type="button" className="btn btn-danger" disabled={busy || !decl.declaration} onClick={() => void act(() => api.del(`/v1/oss/declarations?month=${month}`))}>
+                {t("oss.delete_declaration")}
+              </button>
+            </div>
+            <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>{t("oss.declaration_hint")}</p>
+          </div>
+        )}
 
         {showEditor && (
           <div className="card content" style={{ marginTop: 16 }}>

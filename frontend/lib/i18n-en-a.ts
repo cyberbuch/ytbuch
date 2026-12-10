@@ -140,6 +140,7 @@ export const enA = {
   "mfg.monthly.none": "No record for this month — create a draft or mark “no production”.",
   "closing.steps_title": "Monthly closing — steps",
   "closing.step": "Step",
+  "closing.step.oss": "OSS reports and declaration",
   "closing.step.protocols117": "Art. 117 VAT Act protocols",
   "closing.unissued117": "Unissued Art. 117",
   "closing.step.depreciation": "Depreciation",

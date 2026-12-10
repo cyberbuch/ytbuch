@@ -135,6 +135,11 @@ export interface Invoice {
   location_id?: number;
   exclude_vat?: number;
   vat_article?: string;
+  margin_kind?: string;
+  oss_country?: string;
+  oss_supply_kind?: string;
+  oss_rate_kind?: string;
+  oss_quarter?: string;
   customs_statistical?: string;
   customs_duty?: string;
   customs_vat?: string;

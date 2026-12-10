@@ -471,6 +471,22 @@ pub async fn migrate(db: &Client) -> DbResult<()> {
             order_no VARCHAR,
             description VARCHAR
         );
+        CREATE TABLE IF NOT EXISTS invoice_oss (
+            id INTEGER PRIMARY KEY,
+            country VARCHAR,
+            supply_kind VARCHAR,
+            rate_kind VARCHAR,
+            quarter VARCHAR
+        );
+        CREATE TABLE IF NOT EXISTS oss_declarations (
+            id INTEGER PRIMARY KEY,
+            company_id INTEGER,
+            month VARCHAR,
+            number VARCHAR,
+            journal_entry_id INTEGER,
+            total_base VARCHAR,
+            created_at VARCHAR
+        );
         CREATE TABLE IF NOT EXISTS margin_protocols (
             id INTEGER PRIMARY KEY,
             company_id INTEGER,

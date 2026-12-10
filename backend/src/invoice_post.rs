@@ -256,7 +256,12 @@ async fn plan_for(st: &AppState, inv: &Inv) -> Result<Vec<Jl>, ApiError> {
     let a411 = crate::defaults::resolve(st, company, "customers").await?;
     let a401 = crate::defaults::resolve(st, company, "suppliers").await?;
     let a4531 = crate::defaults::resolve(st, company, "vat_purchase").await?;
-    let a4532 = crate::defaults::resolve(st, company, "vat_sale").await?;
+    let oss_mark = crate::oss_invoice::load(&st.db, inv.id).await?;
+    let a4532 = if oss_mark.is_oss() {
+        acct_or_create(st, company, crate::oss::VAT_ACCOUNT, crate::oss::VAT_ACCOUNT_NAME).await?
+    } else {
+        crate::defaults::resolve(st, company, "vat_sale").await?
+    };
     let lines = invoice_read::lines_of(&st.db, inv.id).await?;
     if inv.direction == "out" {
         push(&mut plan, a411, "debit", total, "0");

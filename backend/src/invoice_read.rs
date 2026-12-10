@@ -83,6 +83,7 @@ pub(crate) struct Extra {
     pub customs_duty: String,
     pub customs_vat: String,
     pub margin_kind: String,
+    pub oss: crate::oss_invoice::Mark,
 }
 
 pub(crate) async fn qry(db: &Db, sql: &str) -> Result<Vec<Row>, ApiError> {
@@ -300,6 +301,10 @@ pub(crate) async fn detail(st: &AppState, sub: &str, id: i32) -> Result<Value, A
     let stamps = crate::audit::stamps_for(&st.db, company, "invoice").await?;
     crate::audit::attach_stamp(&mut v, stamps.get(&id));
     v["audit_history"] = json!(crate::audit::history_for(&st.db, company, "invoice", id).await?);
+    let mark = crate::oss_invoice::load(&st.db, id).await?;
+    for (k, val) in mark.json().as_object().unwrap_or(&serde_json::Map::new()) {
+        v[k] = val.clone();
+    }
     Ok(v)
 }
 
@@ -403,6 +408,7 @@ pub(crate) async fn save_extra(db: &Db, id: i32, e: &Extra) -> Result<(), ApiErr
         )
         .await?;
     }
+    crate::oss_invoice::save(db, id, &e.oss).await?;
     Ok(())
 }
 
