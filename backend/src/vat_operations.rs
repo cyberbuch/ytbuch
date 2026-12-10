@@ -726,3 +726,88 @@ pub async fn mass_accounts(State(st): State<AppState>, headers: HeaderMap, Json(
     }
     Ok(Json(json!({ "updated": updated })))
 }
+
+async fn software_of(db: &Db, id: i32) -> Result<(String, String), ApiError> {
+    let rows = invoice_read::qry(db, &format!("SELECT software_company_name, software_id FROM companies WHERE id = {id}")).await?;
+    Ok(rows.first().map(|x| (cell_str(x, 0), cell_str(x, 1))).unwrap_or_default())
+}
+
+async fn translate_account(db: &Db, target_company: i32, acc_id: i64) -> Result<i32, ApiError> {
+    if acc_id <= 0 {
+        return Ok(0);
+    }
+    let num = invoice_read::qry(db, &format!("SELECT number FROM accounts WHERE id = {acc_id}"))
+        .await?
+        .first()
+        .map(|x| cell_str(x, 0))
+        .unwrap_or_default();
+    if num.is_empty() {
+        return Ok(0);
+    }
+    Ok(account_by_number(db, target_company, &num).await)
+}
+
+/// „Копирай настройките от друга фирма“: операциите се прехвърлят със сметките,
+/// преведени по номер към сметкоплана на целевата фирма. Липсваща сметка остава
+/// празна и се съобщава. Не се копира между фирми с различен счетоводен софтуер.
+pub async fn copy_from(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {
+    let sub = auth_sub(&st, &headers)?;
+    let company = active_or_one(&st, &sub).await?;
+    let obj = form::object(&body)?;
+    let source = form::i32_field(obj, "source_company_id")?.unwrap_or(0);
+    if source <= 0 || source == company {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "source_company_id трябва да е друга фирма"));
+    }
+    if !crate::companies::can_access(&st.db, &sub, source).await? {
+        return Err(api_err(StatusCode::NOT_FOUND, "фирмата източник не е намерена"));
+    }
+    let (t_name, t_id) = software_of(&st.db, company).await?;
+    let (s_name, s_id) = software_of(&st.db, source).await?;
+    if t_name != s_name || t_id != s_id {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "операции не се копират между фирми с различен счетоводен софтуер"));
+    }
+    let rows = invoice_read::qry(&st.db, &format!("{SEL} WHERE company_id = {source} ORDER BY id")).await?;
+    let mut copied = 0;
+    let mut skipped = 0;
+    let mut missing: Vec<String> = Vec::new();
+    for r in &rows {
+        let o = op_json(r);
+        let name = o["name"].as_str().unwrap_or("").to_string();
+        let category = o["category"].as_str().unwrap_or("").to_string();
+        let dup = invoice_read::qry(
+            &st.db,
+            &format!("SELECT id FROM vat_operations WHERE company_id = {company} AND category = {} AND name = {}", lit(&category), lit(&name)),
+        )
+        .await?;
+        if !dup.is_empty() {
+            skipped += 1;
+            continue;
+        }
+        let cp = translate_account(&st.db, company, o["counterpart_account_id"].as_i64().unwrap_or(0)).await?;
+        let vat = translate_account(&st.db, company, o["vat_account_id"].as_i64().unwrap_or(0)).await?;
+        if cp <= 0 {
+            missing.push(format!("{}: сметка за контрагента", name));
+        }
+        if crate::dec::or0(o["rate"].as_str().unwrap_or("0")) > 0 && vat <= 0 {
+            missing.push(format!("{}: ДДС сметка", name));
+        }
+        let op = Op {
+            name,
+            category,
+            vat_code: o["vat_code"].as_i64().unwrap_or(0) as i32,
+            extra_code: o["extra_code"].as_i64().unwrap_or(0) as i32,
+            rate: o["rate"].as_str().unwrap_or("0").to_string(),
+            cp,
+            vat,
+            protocol: o["protocol_117"].as_i64().unwrap_or(0) as i32,
+            protocol_kind: o["protocol_kind"].as_str().unwrap_or("").to_string(),
+            protocol_scope: o["protocol_scope"].as_str().unwrap_or("").to_string(),
+            oss_country: o["oss_country"].as_str().unwrap_or("").to_string(),
+            oss_rate_kind: o["oss_rate_kind"].as_str().unwrap_or("").to_string(),
+            oss_supply_kind: o["oss_supply_kind"].as_str().unwrap_or("").to_string(),
+        };
+        insert(&st, company, &op).await?;
+        copied += 1;
+    }
+    Ok(Json(json!({ "copied": copied, "skipped": skipped, "missing_accounts": missing })))
+}

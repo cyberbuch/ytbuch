@@ -1879,3 +1879,41 @@ async fn protocol_117_goods_enters_both_journals() {
     let _ = invoice_post::unpost_one(&f.st, f.company, src).await;
     purge(&f.st).await;
 }
+
+/// Копиране на операции от друга фирма: сметките се превеждат по номер.
+#[tokio::test]
+async fn vat_operations_copy_from_other_company() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let companies = invoice_read::qry(&f.st.db, "SELECT id FROM companies ORDER BY id").await.unwrap();
+    let other = companies.iter().map(|r| db::cell_i32(r)).find(|id| *id != f.company);
+    let Some(other) = other else { purge(&f.st).await; return };
+    let _ = crate::vat_operations::index(State(f.st.clone()), f.headers.clone()).await.expect("операции");
+    let a411 = account_id(&f.st, f.company, "411").await;
+    let a4532 = account_id(&f.st, f.company, "4532").await;
+    // уникална операция във фирмата източник
+    let src_ops = invoice_read::qry(&f.st.db, &format!("SELECT id FROM vat_operations WHERE company_id = {other} AND name = 'Тест копиране'")).await.unwrap();
+    for r in &src_ops {
+        let _ = invoice_read::exe(&f.st.db, &format!("DELETE FROM vat_operations WHERE id = {}", db::cell_i32(r))).await;
+    }
+    let id = invoice_read::nid(&f.st.db, "vat_operations").await.unwrap();
+    let now = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+    let src411 = account_id(&f.st, other, "411").await;
+    let src4532 = account_id(&f.st, other, "4532").await;
+    invoice_read::exe(&f.st.db, &format!(
+        "INSERT INTO vat_operations (id, company_id, name, category, vat_code, extra_code, rate, counterpart_account_id, vat_account_id, protocol_117, protocol_kind, protocol_scope, oss_country, oss_rate_kind, oss_supply_kind, created_at) \
+         VALUES ({id}, {other}, 'Тест копиране', 'customer', 1, 0, '20', {src411}, {src4532}, 0, '', '', '', '', '', {})", db::lit(&now)
+    )).await.unwrap();
+    let Json(res) = crate::vat_operations::copy_from(State(f.st.clone()), f.headers.clone(), Json(json!({"source_company_id": other}))).await.expect("копиране");
+    assert_eq!(res["copied"].as_i64(), Some(1), "{}", res);
+    let copied = invoice_read::qry(&f.st.db, &format!("SELECT counterpart_account_id, vat_account_id FROM vat_operations WHERE company_id = {} AND name = 'Тест копиране'", f.company)).await.unwrap();
+    assert_eq!(db::cell_i32_at(&copied[0], 0), a411, "сметката е преведена по номер");
+    assert_eq!(db::cell_i32_at(&copied[0], 1), a4532);
+    // повторно копиране прескача същите имена
+    let Json(again) = crate::vat_operations::copy_from(State(f.st.clone()), f.headers.clone(), Json(json!({"source_company_id": other}))).await.expect("повторно");
+    assert_eq!(again["copied"].as_i64(), Some(0));
+    assert!(again["skipped"].as_i64().unwrap_or(0) >= 1);
+    let _ = invoice_read::exe(&f.st.db, &format!("DELETE FROM vat_operations WHERE name = 'Тест копиране'")).await;
+    let _ = a411;
+    purge(&f.st).await;
+}

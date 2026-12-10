@@ -107,6 +107,9 @@ export function SettingsVatOperationsTab() {
   const [massCp, setMassCp] = useState(0);
   const [massVat, setMassVat] = useState(0);
   const [massCategory, setMassCategory] = useState("all");
+  const [companies, setCompanies] = useState<{ id: number; name: string }[]>([]);
+  const [copyFrom, setCopyFrom] = useState(0);
+  const [copyNote, setCopyNote] = useState("");
 
   const load = useCallback(async () => {
     setError("");
@@ -119,6 +122,8 @@ export function SettingsVatOperationsTab() {
       setKinds(ops.protocol_kinds);
       setOssEnabled(ops.oss_enabled);
       setAccounts(acc.items);
+      const cs = await api.get<{ items: { id: number; name: string }[] }>("/v1/companies");
+      setCompanies(cs.items);
       const co = await getActiveCompany();
       const cid = Number((co as { id?: number }).id || 0);
       setCompanyId(cid);
@@ -194,9 +199,28 @@ export function SettingsVatOperationsTab() {
       <h3 className="section-title">{t("settings.tab.vat_operations")}</h3>
       <p className="muted" style={{ fontSize: 12 }}>{t("settings.vat_operations_hint")}</p>
       {error && <div className="error-text">{error}</div>}
+      {copyNote && <div className="muted" style={{ marginBottom: 8 }}>{copyNote}</div>}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "10px 0" }}>
         <button type="button" className="btn btn-primary" onClick={() => { setForm(emptyOp()); setIsNew(true); }}>{t("settings.vat_op_new")}</button>
         <button type="button" className="btn" onClick={() => setMassOpen(!massOpen)}>{t("settings.vat_op_mass")}</button>
+        <select className="select" style={{ maxWidth: 220 }} value={copyFrom} onChange={(e) => setCopyFrom(Number(e.target.value))}>
+          <option value={0}>{t("settings.vat_op_copy_from")}</option>
+          {companies.filter((c) => c.id !== companyId).map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
+        </select>
+        <button
+          type="button"
+          className="btn"
+          disabled={busy || copyFrom <= 0}
+          onClick={() => void act(async () => {
+            const r = await api.post<{ copied: number; skipped: number; missing_accounts: string[] }>("/v1/vat-operations/copy-from", { source_company_id: copyFrom });
+            setCopyNote(
+              `${t("settings.vat_op_copied")}: ${r.copied} · ${t("settings.vat_op_skipped")}: ${r.skipped}` +
+              (r.missing_accounts.length ? ` · ${t("settings.vat_op_missing")}: ${r.missing_accounts.join("; ")}` : "")
+            );
+          })}
+        >
+          {t("settings.vat_op_copy_apply")}
+        </button>
         {(["all", "supplier", "customer"] as const).map((f) => (
           <button key={f} type="button" className={`btn btn-sm${filter === f ? " btn-primary" : ""}`} onClick={() => setFilter(f)}>
             {f === "all" ? t("common.all") : f === "supplier" ? t("settings.vat_op_supplier") : t("settings.vat_op_customer")}
