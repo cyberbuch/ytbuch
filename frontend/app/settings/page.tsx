@@ -66,6 +66,7 @@ function SettingsInner() {
   const [companyForm, setCompanyForm] = useState<Form>({});
   const [saftForm, setSaftForm] = useState<Form>({});
   const [keys, setKeys] = useState({ mistral_api_key: "", zhipu_api_key: "" });
+  const [ossEnabled, setOssEnabled] = useState(false);
   const [rawSettings, setRawSettings] = useState("{}");
 
   const [locations, setLocations] = useState<Location[]>([]);
@@ -143,6 +144,12 @@ function SettingsInner() {
     const raw = str(c.settings, "{}");
     setRawSettings(raw);
     setKeys(parseKeys(raw));
+    try {
+      const parsed = JSON.parse(raw || "{}") as Record<string, unknown>;
+      setOssEnabled(parsed.oss_enabled === true || parsed.oss_enabled === "true" || parsed.oss_enabled === 1);
+    } catch {
+      setOssEnabled(false);
+    }
     setLocations(pack.locations ?? []);
     setOwners(pack.beneficial_owners ?? []);
     setParents(pack.ultimate_parents ?? []);
@@ -196,6 +203,7 @@ function SettingsInner() {
       } catch {
         settingsObj = {};
       }
+      settingsObj.oss_enabled = ossEnabled;
       settingsObj.mistral_api_key = keys.mistral_api_key;
       settingsObj.zhipu_api_key = keys.zhipu_api_key;
       await api.patch(`/v1/companies/${activeId}`, {
@@ -550,6 +558,8 @@ function SettingsInner() {
           setC={setC}
           keys={keys}
           setKeys={setKeys}
+          ossEnabled={ossEnabled}
+          setOssEnabled={setOssEnabled}
           saving={saving}
           onSubmit={saveCompany}
         />

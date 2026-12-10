@@ -124,7 +124,7 @@ fn push(plan: &mut Vec<Jl>, account: Acct, direction: &'static str, amount: Stri
     });
 }
 
-async fn acct_or_create(
+pub(crate) async fn acct_or_create(
     st: &AppState,
     company: i32,
     number: &str,

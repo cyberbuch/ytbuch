@@ -483,6 +483,9 @@ pub async fn update(
     apply_body(&mut c, &body)?;
     check_company_eik(&st.db, &c.eik, id).await?;
     save(&st.db, &c).await?;
+    if crate::oss::enabled(&st.db, id).await {
+        crate::oss::ensure(&st, id).await?;
+    }
     Ok(Json(to_json(&c)))
 }
 

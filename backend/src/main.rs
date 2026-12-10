@@ -107,6 +107,7 @@ mod vat_fmt;
 mod vat_line;
 mod vat_margin;
 mod journal_files;
+mod oss;
 
 #[cfg(test)]
 mod fiscal_check;
@@ -386,6 +387,7 @@ async fn main() {
         .route("/v1/closing-steps", get(closing::steps))
         .route("/v1/vat/margin", get(vat_margin::show).post(vat_margin::create).delete(vat_margin::delete))
         .route("/v1/vat/margin/print", get(vat_margin::print))
+        .route("/v1/oss/status", get(oss::status))
         .route("/v1/journal/{id}/files", get(journal_files::list).post(journal_files::upload))
         .route("/v1/journal/{id}/files/{fid}", get(journal_files::download).delete(journal_files::delete))
         .route(

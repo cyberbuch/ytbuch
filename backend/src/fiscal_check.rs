@@ -985,3 +985,38 @@ async fn margin_export_only_declares_without_posting() {
     assert_eq!(proto["vat_20"].as_str(), Some("0.00"));
     purge(&f.st).await;
 }
+
+/// OSS режимът се включва от настройките на фирмата и създава сметка 4534
+/// „ДДС по OSS режим“ и контрагент „Население“.
+#[tokio::test]
+async fn oss_enable_creates_account_and_population() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let settings_raw = invoice_read::qry(&f.st.db, &format!("SELECT settings FROM companies WHERE id = {}", f.company)).await.unwrap();
+    let original = db::cell_str(&settings_raw[0], 0);
+    let mut obj: Value = serde_json::from_str(&original).unwrap_or(json!({}));
+    let Json(before) = crate::oss::status(State(f.st.clone()), f.headers.clone()).await.expect("статус");
+    assert_eq!(before["enabled"].as_bool(), Some(false));
+    obj["oss_enabled"] = json!(true);
+    crate::companies::update(State(f.st.clone()), f.headers.clone(), axum::extract::Path(f.company), Json(json!({"settings": obj.to_string()}))).await.expect("включване");
+    let Json(on) = crate::oss::status(State(f.st.clone()), f.headers.clone()).await.expect("статус 2");
+    assert_eq!(on["enabled"].as_bool(), Some(true));
+    let aid = on["account_id"].as_i64().expect("сметка") as i32;
+    let cid = on["counterpart_id"].as_i64().expect("контрагент") as i32;
+    assert!(aid > 0 && cid > 0);
+    assert!(on["missing"].as_array().unwrap().is_empty(), "{}", on["missing"]);
+    let acc = invoice_read::qry(&f.st.db, &format!("SELECT number, name FROM accounts WHERE id = {aid}")).await.unwrap();
+    assert_eq!(db::cell_str(&acc[0], 0), "4534");
+    assert_eq!(db::cell_str(&acc[0], 1), "ДДС по OSS режим");
+    let cp = invoice_read::qry(&f.st.db, &format!("SELECT name FROM counterparts WHERE id = {cid}")).await.unwrap();
+    assert_eq!(db::cell_str(&cp[0], 0), "Население");
+    obj["oss_enabled"] = json!(false);
+    crate::companies::update(State(f.st.clone()), f.headers.clone(), axum::extract::Path(f.company), Json(json!({"settings": obj.to_string()}))).await.expect("изключване");
+    let Json(off) = crate::oss::status(State(f.st.clone()), f.headers.clone()).await.expect("статус 3");
+    assert_eq!(off["enabled"].as_bool(), Some(false));
+    assert_eq!(off["account_id"].as_i64(), Some(aid as i64), "изключването не трие сметката");
+    let _ = invoice_read::exe(&f.st.db, &format!("DELETE FROM accounts WHERE id = {aid}")).await;
+    let _ = invoice_read::exe(&f.st.db, &format!("DELETE FROM counterparts WHERE id = {cid}")).await;
+    let _ = invoice_read::exe(&f.st.db, &format!("UPDATE companies SET settings = {} WHERE id = {}", db::lit(&original), f.company)).await;
+    purge(&f.st).await;
+}

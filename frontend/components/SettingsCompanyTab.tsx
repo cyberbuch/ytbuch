@@ -10,6 +10,8 @@ export function SettingsCompanyTab({
   setC,
   keys,
   setKeys,
+  ossEnabled,
+  setOssEnabled,
   saving,
   onSubmit,
 }: {
@@ -18,6 +20,8 @@ export function SettingsCompanyTab({
   setC: (k: string, v: string) => void;
   keys: { mistral_api_key: string; zhipu_api_key: string };
   setKeys: (fn: (k: { mistral_api_key: string; zhipu_api_key: string }) => { mistral_api_key: string; zhipu_api_key: string }) => void;
+  ossEnabled: boolean;
+  setOssEnabled: (v: boolean) => void;
   saving: boolean;
   onSubmit: (e: FormEvent) => void;
 }) {
@@ -155,6 +159,18 @@ export function SettingsCompanyTab({
             </SettingsField>
             <SettingsField label={t("companies.fiscal_year_start_month")}>
               <input className="input" type="number" min={1} max={12} value={companyForm.fiscal_year_start_month ?? "1"} onChange={(e) => setC("fiscal_year_start_month", e.target.value)} />
+            </SettingsField>
+          </div>
+
+          <h3 className="section-title" style={{ marginTop: 22 }}>
+            {t("settings.section.oss")}
+          </h3>
+          <div className="form-grid">
+            <SettingsField label={t("settings.oss_enabled")} span={2}>
+              <input type="checkbox" checked={ossEnabled} onChange={(e) => setOssEnabled(e.target.checked)} />
+              <p className="muted" style={{ fontSize: 12, margin: "4px 0 0" }}>
+                {t("settings.oss_hint")}
+              </p>
             </SettingsField>
           </div>
 
