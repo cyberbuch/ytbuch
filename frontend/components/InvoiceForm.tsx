@@ -72,7 +72,7 @@ export function InvoiceForm({ mode, invoiceId }: Props) {
   const [ossRateKind, setOssRateKind] = useState("standard");
   const [ossQuarter, setOssQuarter] = useState("");
   const [ossQuarters, setOssQuarters] = useState<{ label: string }[]>([]);
-  const [vatOps, setVatOps] = useState<{ id: number; name: string; category: string; rate: string; rate_locked: boolean }[]>([]);
+  const [vatOps, setVatOps] = useState<{ id: number; name: string; category: string; rate: string; rate_locked: boolean; counterpart_account_id: number; vat_account_id: number }[]>([]);
   const [docOperation, setDocOperation] = useState(0);
   const [ossEnabled, setOssEnabled] = useState(false);
   const [ossCountries, setOssCountries] = useState<{ code: string; name: string; currency: string; standard: string; reduced: string; goods_only: boolean }[]>([]);
@@ -185,7 +185,7 @@ export function InvoiceForm({ mode, invoiceId }: Props) {
     let cancelled = false;
     (async () => {
       try {
-        const r = await api.get<{ items: { id: number; name: string; category: string; rate: string; rate_locked: boolean }[] }>("/v1/vat-operations");
+        const r = await api.get<{ items: { id: number; name: string; category: string; rate: string; rate_locked: boolean; counterpart_account_id: number; vat_account_id: number }[] }>("/v1/vat-operations");
         if (!cancelled) setVatOps(r.items);
       } catch {
         if (!cancelled) setVatOps([]);
@@ -578,7 +578,10 @@ export function InvoiceForm({ mode, invoiceId }: Props) {
             <label className="label">{t("invoices.vat_operation_document")}</label>
             <select className="select" value={docOperation} onChange={(e) => setDocOperation(Number(e.target.value))}>
               <option value={0}>{t("invoices.vat_operation_auto")}</option>
-              {vatOps.filter((o) => o.category === (direction === "in" ? "supplier" : "customer")).map((o) => (
+              {vatOps
+                .filter((o) => o.category === (direction === "in" ? "supplier" : "customer"))
+                .filter((o) => o.counterpart_account_id > 0 && (Number(o.rate) === 0 || o.vat_account_id > 0))
+                .map((o) => (
                 <option key={o.id} value={o.id}>{o.name} · {o.rate}%</option>
               ))}
             </select>

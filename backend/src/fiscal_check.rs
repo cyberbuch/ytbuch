@@ -33,7 +33,7 @@ const CP_NAME: &str = "Тест Фискален К";
 const PROD_CODE: &str = "TST-FISCAL";
 const BUY_NO: &str = "T-FISCAL-BUY";
 const SELL_NO: &str = "T-FISCAL-SELL";
-const MARK_NOS: &[&str] = &[BUY_NO, SELL_NO, "T-GA-BUY", "T-GA-SELL", "T-GB-BUY", "T-GB-SELL", "T-MAT-AUTO-BUY", "T-MAT-SELL-BUY", "T-MAT-SELL-OUT", "T-MARG-BUY", "T-MARG-SELL", "T-MARG-EXP-BUY", "T-MARG-EXP-SELL", "T-MARG-LOSS-BUY", "T-MARG-LOSS-SELL", "T-MARG-CN", "T-MARG-117", "T-MARG-117-P", "T-OSS-SELL", "T-OSS-CN", "T-OSS-AT", "T-VOP-SELL", "T-VOP-BUY", "T-VOP-VOD", "T-VOP-BAD", "T-VOP-MBUY", "T-VOP-MSELL", "T-VOP-OSS", "T-FX-SELL"];
+const MARK_NOS: &[&str] = &[BUY_NO, SELL_NO, "T-GA-BUY", "T-GA-SELL", "T-GB-BUY", "T-GB-SELL", "T-MAT-AUTO-BUY", "T-MAT-SELL-BUY", "T-MAT-SELL-OUT", "T-MARG-BUY", "T-MARG-SELL", "T-MARG-EXP-BUY", "T-MARG-EXP-SELL", "T-MARG-LOSS-BUY", "T-MARG-LOSS-SELL", "T-MARG-CN", "T-MARG-117", "T-MARG-117-P", "T-OSS-SELL", "T-OSS-CN", "T-OSS-AT", "T-VOP-SELL", "T-VOP-BUY", "T-VOP-VOD", "T-VOP-BAD", "T-VOP-MBUY", "T-VOP-MSELL", "T-VOP-OSS", "T-FX-SELL", "T-117-GOODS", "T-117-P"];
 const MARK_CODES: &[&str] = &[PROD_CODE, "TST-GOODS-A", "TST-GOODS-B", "TST-MAT-AUTO", "TST-MAT-SELL"];
 
 /// `next_id` е MAX(id)+1 — паралелните тестове биха разменили id-тата.
@@ -1839,5 +1839,43 @@ async fn vat_operations_mass_edit_and_account_lock() {
     let _ = crate::vat_operations::remove(State(f.st.clone()), f.headers.clone(), axum::extract::Path(ooid)).await;
     let _ = crate::vat_operations::remove(State(f.st.clone()), f.headers.clone(), axum::extract::Path(oid)).await;
     oss_restore(&f, &original).await;
+    purge(&f.st).await;
+}
+
+/// Протокол по чл.117 при ВОП на стоки и материали: влиза и в двата дневника
+/// (покупки с данъчен кредит, продажби с начислен ДДС) и се нетира до нула.
+#[tokio::test]
+async fn protocol_117_goods_enters_both_journals() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let (code, Json(inv)) = invoices::create(State(f.st.clone()), f.headers.clone(), Json(json!({
+        "direction": "in", "document_type": "01", "number": "T-117-GOODS",
+        "issue_date": "2031-11-05", "due_date": "2031-11-05", "accounting_month": "2031-11",
+        "counterpart_id": f.counterpart, "exclude_vat": 1,
+        "lines": [{"product_id": f.product, "quantity": "1", "unit_price": "1000.00", "vat_rate": "0", "net_amount": "1000.00", "vat_amount": "0.00", "total_amount": "1000.00"}],
+    }))).await.expect("ВОП фактура");
+    assert_eq!(code, axum::http::StatusCode::CREATED);
+    let src = inv["id"].as_i64().expect("id") as i32;
+    invoice_post::post_one(&f.st, f.company, src).await.expect("пост ВОП");
+    let (pc, Json(p)) = crate::invoice_special::issue_protocol(State(f.st.clone()), f.headers.clone(), axum::extract::Path(src), Some(Json(json!({"number": "T-117-P", "vat_article": "чл. 117"})))).await.expect("протокол");
+    assert_eq!(pc, axum::http::StatusCode::CREATED);
+    let pid = p["id"].as_i64().expect("id") as i32;
+    assert_eq!(p["document_type"].as_str(), Some("09"));
+    invoice_post::post_one(&f.st, f.company, pid).await.expect("пост протокол");
+    let Json(reg) = crate::vat::registers(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat::PeriodQ { period: Some("2031-11".into()), kind: None })).await.expect("дневници");
+    let pr = reg["purchases"].as_array().unwrap().iter().find(|l| l["document_number"].as_str() == Some("T-117-P")).expect("ред в покупки");
+    assert_eq!(pr["base_full_credit"].as_str(), Some("1000.00"));
+    assert_eq!(pr["vat_full_credit"].as_str(), Some("200.00"));
+    let sr = reg["sales"].as_array().unwrap().iter().find(|l| l["document_number"].as_str() == Some("T-117-P")).expect("ред в продажби");
+    assert_eq!(sr["vop_sales_base"].as_str(), Some("1000.00"));
+    assert_eq!(sr["vop_sales_vat"].as_str(), Some("200.00"));
+    let cells = &reg["cells"];
+    assert_eq!(cells["01-31"].as_str(), Some("1000.00"));
+    assert_eq!(cells["01-41"].as_str(), Some("200.00"));
+    assert_eq!(cells["01-12"].as_str(), Some("1000.00"));
+    assert_eq!(cells["01-22"].as_str(), Some("200.00"));
+    assert_eq!(cells["01-50"].as_str(), Some("0.00"), "ДДС за внасяне се нетира до нула");
+    let _ = invoice_post::unpost_one(&f.st, f.company, pid).await;
+    let _ = invoice_post::unpost_one(&f.st, f.company, src).await;
     purge(&f.st).await;
 }

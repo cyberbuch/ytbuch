@@ -249,6 +249,7 @@ export const bgA = {
   "settings.vat_op_cp_account": "Сметка за контрагента",
   "settings.vat_op_vat_account": "ДДС сметка",
   "settings.vat_op_protocol": "Протокол по чл.117",
+  "settings.vat_op_protocol_scope": "Обхват на протокола",
   "settings.vat_op_protocol_kind": "Вид на протокола",
   "settings.vat_op_locked": "След запис категорията, ставката и кодовете се заключват — сменят се само наименованието, сметките и полетата за протокол.",
   "settings.vat_op_oss_locked": "Това е ДДС операция за OSS режим — държавата, ставката, видът ставка и видът доставка ѝ не се променят. За друга комбинация създайте нова операция.",

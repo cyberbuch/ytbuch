@@ -526,19 +526,25 @@ async fn collect(st: &AppState, company_id: i32, period: &vat_fmt::Period) -> Re
     let mut vies_map: std::collections::HashMap<String, (i64, i64, i64)> = std::collections::HashMap::new();
     for row in &rows {
         let vt = cell_str(row, 7);
-        if vt != "purchase" && vt != "sales" {
-            continue;
-        }
+        // Протоколът по чл.117 (ВОП на стоки и материали, услуги) се самоначислява
+        // и влиза и в двата дневника: покупки с данъчен кредит, продажби с начислен ДДС.
+        let kinds: Vec<&str> = match vt.as_str() {
+            "purchase" => vec!["purchase"],
+            "sales" => vec!["sales"],
+            "both" => vec!["purchase", "sales"],
+            _ => continue,
+        };
         let owner = cell_i32_at(row, 1);
         if owner != 0 && owner != company_id {
             continue;
         }
-        let ln = one_line(st, company_id, row, &vt).await?;
+        for kind in kinds {
+        let ln = one_line(st, company_id, row, kind).await?;
         let id = cell_i32_at(row, 0);
         if ln.margin_excluded || ln.oss_excluded || ln.op_excluded {
             continue;
         }
-        if vt == "purchase" {
+        if kind == "purchase" {
             let n = cells.purch_n + 1;
             cells.add(&ln);
             purchases.push(ln.to_json(id, n as i32));
@@ -554,6 +560,7 @@ async fn collect(st: &AppState, company_id: i32, period: &vat_fmt::Period) -> Re
             cells.add(&ln);
             sales.push(ln.to_json(id, n as i32));
             pro.extend(pro_line(&co.vat, &period.nap, &co.branch, n, &ln));
+        }
         }
     }
     cells.finish();

@@ -26,7 +26,7 @@ export function InvoiceFormLines({
   setItemOpenFor: (i: number) => void;
   setItemQuery: (v: string) => void;
   units: UnitOfMeasure[];
-  operations: { id: number; name: string; category: string; rate: string; rate_locked: boolean }[];
+  operations: { id: number; name: string; category: string; rate: string; rate_locked: boolean; counterpart_account_id: number; vat_account_id: number }[];
   direction: string;
 }) {
   return (
@@ -137,6 +137,7 @@ export function InvoiceFormLines({
                       {operations
                         .filter((o) => o.category === (direction === "in" ? "supplier" : "customer"))
                         .filter((o) => !o.rate_locked || Number(o.rate) === Number(l.vat_rate))
+                        .filter((o) => o.counterpart_account_id > 0 && (Number(o.rate) === 0 || o.vat_account_id > 0))
                         .map((o) => (
                           <option key={o.id} value={o.id}>{o.name}</option>
                         ))}

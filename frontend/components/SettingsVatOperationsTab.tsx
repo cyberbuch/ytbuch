@@ -345,7 +345,22 @@ export function SettingsVatOperationsTab() {
             </div>
             <div className="field">
               <label className="label">{t("settings.vat_op_code")}</label>
-              <select className="select" value={form.vat_code} disabled={locked} onChange={(e) => setForm({ ...form, vat_code: Number(e.target.value) })}>
+              <select
+                className="select"
+                value={form.vat_code}
+                disabled={locked}
+                onChange={(e) => {
+                  const code = Number(e.target.value);
+                  const next: Operation = { ...form, vat_code: code, extra_code: 0 };
+                  if (form.category === "supplier" && (code === 1 || code === 2) && (form.vat_code === 1 || form.vat_code === 2) && code !== form.vat_code) {
+                    const sibling = items.find((o) => o.category === "supplier" && o.vat_code === code && o.vat_account_id > 0);
+                    const byNumber = accounts.find((x) => x.number === (code === 1 ? "4531" : "4537"));
+                    const target = sibling?.vat_account_id ?? byNumber?.id ?? 0;
+                    if (target > 0) next.vat_account_id = target;
+                  }
+                  setForm(next);
+                }}
+              >
                 {Object.entries(form.category === "supplier" ? PURCHASE_LABELS : SALES_LABELS).map(([k, v]) => (
                   <option key={k} value={k}>{k} — {v}</option>
                 ))}
@@ -388,13 +403,22 @@ export function SettingsVatOperationsTab() {
                   </select>
                 </div>
                 {form.protocol_117 === 1 && (
-                  <div className="field">
-                    <label className="label">{t("settings.vat_op_protocol_kind")}</label>
-                    <select className="select" value={form.protocol_kind} disabled={ossLocked} onChange={(e) => setForm({ ...form, protocol_kind: e.target.value })}>
-                      <option value="">—</option>
-                      {kinds.map((k) => <option key={k} value={k}>{k}</option>)}
-                    </select>
-                  </div>
+                  <>
+                    <div className="field">
+                      <label className="label">{t("settings.vat_op_protocol_kind")}</label>
+                      <select className="select" value={form.protocol_kind} disabled={ossLocked} onChange={(e) => setForm({ ...form, protocol_kind: e.target.value, protocol_scope: e.target.value === "Услуга" ? form.protocol_scope : "Дневник покупки/продажби" })}>
+                        <option value="">—</option>
+                        {kinds.map((k) => <option key={k} value={k}>{k}</option>)}
+                      </select>
+                    </div>
+                    <div className="field">
+                      <label className="label">{t("settings.vat_op_protocol_scope")}</label>
+                      <select className="select" value={form.protocol_scope} disabled={ossLocked || form.protocol_kind !== "Услуга"} onChange={(e) => setForm({ ...form, protocol_scope: e.target.value })}>
+                        <option value="Дневник покупки/продажби">Дневник покупки/продажби</option>
+                        <option value="Дневник продажби">Дневник продажби</option>
+                      </select>
+                    </div>
+                  </>
                 )}
               </>
             )}

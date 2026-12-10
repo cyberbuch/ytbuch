@@ -322,8 +322,8 @@ pub(crate) async fn ensure_defaults(st: &AppState, company: i32) -> Result<usize
     }
     let a401 = account_by_number(&st.db, company, "401").await;
     let a411 = account_by_number(&st.db, company, "411").await;
-    let a4531 = account_by_number(&st.db, company, "4531").await;
-    let a4532 = account_by_number(&st.db, company, "4532").await;
+    let a4531 = crate::invoice_post::acct_or_create(st, company, "4531", "Начислен данък върху добавената стойност за покупките").await?.id;
+    let a4532 = crate::invoice_post::acct_or_create(st, company, "4532", "Начислен данък върху добавената стойност за продажбите").await?.id;
     let a4537 = crate::invoice_post::acct_or_create(st, company, "4537", "Неизползван данъчен кредит").await?.id;
     let mut made = 0;
     let add = |name: &str, cat: &str, code: i32, extra: i32, rate: &str, cp: i32, vat: i32, proto: i32, kind: &str| -> Op {

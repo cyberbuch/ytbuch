@@ -244,6 +244,7 @@ export const enA = {
   "settings.vat_op_cp_account": "Counterpart account",
   "settings.vat_op_vat_account": "VAT account",
   "settings.vat_op_protocol": "Art. 117 protocol",
+  "settings.vat_op_protocol_scope": "Protocol scope",
   "settings.vat_op_protocol_kind": "Protocol type",
   "settings.vat_op_locked": "After saving, category, rate and codes are locked — only the name, accounts and protocol fields can change.",
   "settings.vat_op_oss_locked": "This is an OSS VAT operation — its country, rate, rate type and supply type cannot change. Create a new operation for another combination.",
