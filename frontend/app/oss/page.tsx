@@ -8,6 +8,7 @@ import { useCallback, useEffect, useState } from "react";
 import { RequireAuth } from "../../components/RequireAuth";
 import { useI18n } from "../../components/I18nProvider";
 import { api, downloadFile, ACTIVE_COMPANY_EVENT } from "../../lib/api";
+import { OssReturnPanel } from "../../components/OssReturnPanel";
 
 interface Status {
   enabled: boolean;
@@ -382,6 +383,8 @@ export default function OssPage() {
             <p className="muted" style={{ fontSize: 12, marginTop: 8 }}>{t("oss.declaration_hint")}</p>
           </div>
         )}
+
+        <OssReturnPanel />
 
         {showEditor && (
           <div className="card content" style={{ marginTop: 16 }}>

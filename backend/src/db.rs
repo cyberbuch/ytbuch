@@ -478,6 +478,19 @@ pub async fn migrate(db: &Client) -> DbResult<()> {
             rate_kind VARCHAR,
             quarter VARCHAR
         );
+        CREATE TABLE IF NOT EXISTS oss_returns (
+            id INTEGER PRIMARY KEY,
+            company_id INTEGER,
+            year INTEGER,
+            quarter INTEGER,
+            status VARCHAR,
+            data VARCHAR,
+            total_payable VARCHAR,
+            submitted_at VARCHAR,
+            incoming_number VARCHAR,
+            created_at VARCHAR,
+            updated_at VARCHAR
+        );
         CREATE TABLE IF NOT EXISTS oss_declarations (
             id INTEGER PRIMARY KEY,
             company_id INTEGER,

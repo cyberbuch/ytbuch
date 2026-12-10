@@ -21,6 +21,91 @@ pub fn xlsx(grid: &[Vec<String>], bg: bool) -> Vec<u8> {
     ])
 }
 
+/// XLSX с няколко листа (име + таблица). Общите стилове покриват всички листове.
+pub fn xlsx_multi(sheets: &[(String, Vec<Vec<String>>)], bg: bool) -> Vec<u8> {
+    let mut index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+    for (_, grid) in sheets {
+        for row in grid {
+            for cell in row {
+                if let Some(num) = number(cell) {
+                    if !index.contains_key(&num.dp) {
+                        let s = index.len() + 1;
+                        index.insert(num.dp, s);
+                    }
+                }
+            }
+        }
+    }
+    let styles = styles_from_index(&index, bg);
+    let mut names = String::new();
+    let mut rels = String::new();
+    let mut types = String::new();
+    let mut files: Vec<(String, Vec<u8>)> = Vec::new();
+    for (i, (name, grid)) in sheets.iter().enumerate() {
+        let n = i + 1;
+        let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' { c } else { '_' }).take(31).collect();
+        names.push_str(&format!("<sheet name=\"{safe}\" sheetId=\"{n}\" r:id=\"rId{n}\"/>"));
+        rels.push_str(&format!("<Relationship Id=\"rId{n}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{n}.xml\"/>"));
+        types.push_str(&format!("<Override PartName=\"/xl/worksheets/sheet{n}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>"));
+        files.push((format!("xl/worksheets/sheet{n}.xml"), worksheet_with(grid, &index).into_bytes()));
+    }
+    let styles_rid = sheets.len() + 1;
+    rels.push_str(&format!("<Relationship Id=\"rId{styles_rid}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>"));
+    let workbook = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" \
+         xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">\
+         <sheets>{names}</sheets></workbook>"
+    );
+    let content_types = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\
+         <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\
+         <Default Extension=\"xml\" ContentType=\"application/xml\"/>\
+         <Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>\
+         <Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>\
+         {types}</Types>"
+    );
+    let mut all: Vec<(&str, &[u8])> = vec![
+        ("[Content_Types].xml", content_types.as_bytes()),
+        ("_rels/.rels", ROOT_RELS.as_bytes()),
+        ("xl/workbook.xml", workbook.as_bytes()),
+        ("xl/_rels/workbook.xml.rels", rels.as_bytes()),
+        ("xl/styles.xml", styles.as_bytes()),
+    ];
+    for (name, data) in &files {
+        all.push((name.as_str(), data.as_slice()));
+    }
+    pack(&all)
+}
+
+fn styles_from_index(index: &std::collections::HashMap<usize, usize>, bg: bool) -> String {
+    let mut entries: Vec<(&usize, &usize)> = index.iter().collect();
+    entries.sort_by_key(|(_, style)| **style);
+    let mut num_fmts = String::new();
+    let mut xfs = String::new();
+    let mut count = 0;
+    for (dp, style) in entries {
+        let id = 176 + style;
+        let locale = if bg { "[$-402]" } else { "" };
+        num_fmts.push_str(&format!("<numFmt numFmtId=\"{id}\" formatCode=\"{locale}#,##0.{}\"/>", "0".repeat(*dp)));
+        xfs.push_str(&format!("<xf numFmtId=\"{id}\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyNumberFormat=\"1\"/>"));
+        count += 1;
+    }
+    format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\
+         <styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">\
+         <numFmts count=\"{count}\">{num_fmts}</numFmts>\
+         <fonts count=\"1\"><font><sz val=\"11\"/><name val=\"Calibri\"/></font></fonts>\
+         <fills count=\"1\"><fill><patternFill patternType=\"none\"/></fill></fills>\
+         <borders count=\"1\"><border/></borders>\
+         <cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>\
+         <cellXfs count=\"{total}\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>{xfs}</cellXfs>\
+         </styleSheet>",
+        total = count + 1
+    )
+}
+
 pub fn ods(grid: &[Vec<String>], bg: bool) -> Vec<u8> {
     let content = ods_content(grid, bg);
     pack(&[
@@ -31,7 +116,10 @@ pub fn ods(grid: &[Vec<String>], bg: bool) -> Vec<u8> {
 }
 
 fn worksheet(grid: &[Vec<String>]) -> String {
-    let styles = style_index(grid);
+    worksheet_with(grid, &style_index(grid))
+}
+
+fn worksheet_with(grid: &[Vec<String>], styles: &std::collections::HashMap<usize, usize>) -> String {
     let mut rows = String::new();
     for (r, row) in grid.iter().enumerate() {
         let n = r + 1;

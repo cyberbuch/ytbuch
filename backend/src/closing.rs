@@ -449,13 +449,25 @@ pub async fn steps(
     let oss_drafts = oss_st["drafts"].as_i64().unwrap_or(0);
     let oss_expected = dec::or0(oss_st["expected_base"].as_str().unwrap_or("0"));
     let oss_decl = &oss_st["declaration"];
-    let oss_done = !oss_on || (oss_drafts == 0 && (oss_expected == 0 || oss_st["matches"].as_bool().unwrap_or(false)));
+    let oss_quarter_end = month % 3 == 0;
+    let oss_ret = if oss_on && oss_quarter_end {
+        crate::oss_return::status(&st.db, company, year, month / 3).await?
+    } else {
+        json!({})
+    };
+    let oss_submitted = oss_ret["submitted"].as_bool().unwrap_or(false);
+    let oss_done = !oss_on
+        || (oss_drafts == 0
+            && (oss_expected == 0 || oss_st["matches"].as_bool().unwrap_or(false))
+            && (!oss_quarter_end || oss_submitted));
     let oss_note = if !oss_on {
         "без OSS режим"
     } else if oss_drafts > 0 {
         "има незавършени чернови"
     } else if oss_expected == 0 {
         "няма OSS доставки"
+    } else if oss_quarter_end && !oss_submitted {
+        "чака отбелязване на OSS справката като подадена"
     } else if oss_st["matches"].as_bool().unwrap_or(false) {
         "декларирано в дневника"
     } else {

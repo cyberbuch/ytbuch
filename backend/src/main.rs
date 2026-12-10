@@ -112,6 +112,8 @@ mod oss_rates;
 mod oss_reports;
 mod oss_decl;
 mod oss_invoice;
+mod oss_return;
+mod oss_delivery;
 
 #[cfg(test)]
 mod fiscal_check;
@@ -394,6 +396,12 @@ async fn main() {
         .route("/v1/oss/status", get(oss::status))
         .route("/v1/oss/countries", get(oss_reports::countries))
         .route("/v1/oss/declarations", get(oss_decl::index).post(oss_decl::create).delete(oss_decl::remove))
+        .route("/v1/oss/deliveries", get(oss_delivery::index))
+        .route("/v1/oss/returns", get(oss_return::index).post(oss_return::prepare).delete(oss_return::remove))
+        .route("/v1/oss/returns/list", get(oss_return::list))
+        .route("/v1/oss/returns/submit", post(oss_return::submit))
+        .route("/v1/oss/returns/unsubmit", post(oss_return::unsubmit))
+        .route("/v1/oss/returns/print", get(oss_return::print))
         .route("/v1/oss/reports", get(oss_reports::index).post(oss_reports::create))
         .route("/v1/oss/reports/{id}", get(oss_reports::show).patch(oss_reports::update).delete(oss_reports::remove))
         .route("/v1/oss/reports/{id}/preview", get(oss_reports::preview))

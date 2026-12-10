@@ -153,6 +153,7 @@ pub async fn close(
     }
     crate::vat_margin::closing_guard(&st.db, company, &format!("{year}-{month:02}")).await?;
     crate::oss_decl::closing_guard(&st.db, company, &format!("{year}-{month:02}")).await?;
+    crate::oss_return::closing_guard(&st.db, company, &format!("{year}-{month:02}")).await?;
     let notes = form::str_field(obj, "notes")?.unwrap_or_default();
     let closed_at = form::str_field(obj, "closed_at")?.unwrap_or_default();
     let rows = rows_for(&st.db, company, year).await?;

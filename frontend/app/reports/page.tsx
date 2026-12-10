@@ -23,6 +23,7 @@ import {
   isFs,
 } from "./types";
 import { ChronoTable, CorrSide, FirmTableRow, LedgerTables, TrialTable } from "./tables";
+import { OssDeliveries } from "./OssDeliveries";
 
 const TABS: { kind: Kind; key: string }[] = [
   { kind: "trial_balance", key: "reports.tab.trial" },
@@ -35,6 +36,7 @@ const TABS: { kind: Kind; key: string }[] = [
   { kind: "chronological", key: "reports.tab.chrono" },
   { kind: "counterpart_trial", key: "reports.tab.cp_trial" },
   { kind: "counterpart_chrono", key: "reports.tab.cp_chrono" },
+  { kind: "oss_deliveries", key: "reports.tab.oss" },
 ];
 
 function yearStart(): string {
@@ -64,6 +66,7 @@ function ReportsInner() {
   const [ledger, setLedger] = useState<LedgerData | null>(null);
   const [corr, setCorr] = useState<CorrData | null>(null);
   const [fs, setFs] = useState<FsData | null>(null);
+  const [oss, setOss] = useState(false);
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
@@ -87,9 +90,12 @@ function ReportsInner() {
     setLedger(null);
     setCorr(null);
     setFs(null);
+    setOss(false);
     try {
       const path = `/v1/reports?${qs(kind, from, to, account, cpid)}`;
-      if (kind === "general_ledger") {
+      if (kind === "oss_deliveries") {
+        setOss(true);
+      } else if (kind === "general_ledger") {
         setLedger(await api.get<LedgerData>(path));
       } else if (kind === "correspondence_ledger") {
         setCorr(await api.get<CorrData>(path));
@@ -152,7 +158,7 @@ function ReportsInner() {
     }
   };
 
-  const hasData = !!(trial || chrono || ledger || corr || fs);
+  const hasData = !!(trial || chrono || ledger || corr || fs || oss);
 
   return (
     <div>
@@ -220,10 +226,12 @@ function ReportsInner() {
         </div>
       </div>
 
+      {kind === "oss_deliveries" && <OssDeliveries from={from} to={to} />}
+
       {error && <div className="error-text no-print">{error}</div>}
       {loading && <div className="muted">{t("common.loading")}</div>}
 
-      {hasData && (
+      {hasData && kind !== "oss_deliveries" && (
         <div className="btn-row wrap no-print" style={{ marginBottom: 12 }}>
           <IconButton icon="print" title={t("reports.print")} onClick={() => window.print()} />
           {(["pdf", "xlsx", "ods"] as const).map((fmt) => (

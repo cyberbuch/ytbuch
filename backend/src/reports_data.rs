@@ -266,6 +266,7 @@ pub fn slug(kind: &str) -> &'static str {
         "cash_flow" => "parichen-potok",
         "equity" => "sobstven-kapital",
         "stock" => "sklad",
+        "oss_deliveries" => "oss-dostavki",
         _ => "spravka",
     }
 }
@@ -284,6 +285,7 @@ pub fn kind_ok(kind: &str) -> bool {
             | "cash_flow"
             | "equity"
             | "stock"
+            | "oss_deliveries"
     )
 }
 

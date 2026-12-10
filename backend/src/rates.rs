@@ -54,7 +54,9 @@ async fn per_eur(db: &crate::db::Db, code: &str, date: &str) -> Result<(String, 
             best = Some((day, cell_str(row, 0)));
         }
     }
-    best.ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("няма курс за {code}")))
+    best
+        .map(|(day, rate)| (rate, day))
+        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, format!("няма курс за {code}")))
 }
 
 fn row_json(id: i32, code: &str, rate: &str, date: &str) -> Value {

@@ -25,6 +25,12 @@ pub struct Rq {
     location_id: Option<String>,
     format: Option<String>,
     bg: Option<String>,
+    group: Option<String>,
+    country: Option<String>,
+    supply: Option<String>,
+    rate_kind: Option<String>,
+    source: Option<String>,
+    corrections: Option<String>,
 }
 
 pub async fn index(
@@ -47,6 +53,27 @@ pub async fn export(
     }
     let built = prepare(&st, &headers, &q).await?;
     let bg = q.bg.as_deref() == Some("1");
+    if q.kind.as_deref() == Some("oss_deliveries") && format == "xlsx" {
+        let sub = auth_sub(&st, &headers)?;
+        let company = active_or_one(&st, &sub).await?;
+        let f = crate::oss_delivery::Filters {
+            from: q.from.clone(),
+            to: q.to.clone(),
+            group: q.group.clone(),
+            country: q.country.clone(),
+            supply: q.supply.clone(),
+            rate_kind: q.rate_kind.clone(),
+            source: q.source.clone(),
+            corrections: q.corrections.clone(),
+        };
+        let bytes = crate::oss_delivery::xlsx(&st, company, &f, bg).await?;
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+            .header(header::CONTENT_DISPOSITION, "attachment; filename=\"oss-dostavki.xlsx\"")
+            .body(Body::from(bytes))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()));
+    }
     let (bytes, mime) = match format {
         "pdf" => (crate::report::grid_pdf(&built.grid)?, "application/pdf"),
         "xlsx" => (
@@ -103,6 +130,19 @@ async fn prepare(st: &AppState, headers: &HeaderMap, q: &Rq) -> Result<Built, Ap
         return Err(api_err(StatusCode::BAD_REQUEST, "counterpart_id е задължителен"));
     }
     let filter_cp = if wants_cp { cpid } else { 0 };
+    if kind == "oss_deliveries" {
+        let f = crate::oss_delivery::Filters {
+            from: Some(from.to_string()),
+            to: Some(to.to_string()),
+            group: q.group.clone(),
+            country: q.country.clone(),
+            supply: q.supply.clone(),
+            rate_kind: q.rate_kind.clone(),
+            source: q.source.clone(),
+            corrections: q.corrections.clone(),
+        };
+        return crate::oss_delivery::sheet(st, company, &f).await;
+    }
     if kind == "stock" {
         let loc = q.location_id.as_deref().unwrap_or("").trim().parse::<i32>().unwrap_or(0);
         return crate::stock_report::sheet(&st.db, company, from, to, loc).await;

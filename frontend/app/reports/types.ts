@@ -8,7 +8,8 @@ export type Kind =
   | "balance_sheet"
   | "income_statement"
   | "cash_flow"
-  | "equity";
+  | "equity"
+  | "oss_deliveries";
 
 export interface Counterpart {
   id: number;
