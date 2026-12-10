@@ -1491,3 +1491,75 @@ async fn oss_quarters_rates_and_fx() {
     oss_restore(&f, &original).await;
     purge(&f.st).await;
 }
+
+/// ДДС операции: готовият списък, уникално име, заключване след запис и OSS правила.
+#[tokio::test]
+async fn vat_operations_nomenclature() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let Json(list) = crate::vat_operations::index(State(f.st.clone()), f.headers.clone()).await.expect("списък");
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 34, "готови операции: {}", items.len());
+    assert!(items.iter().any(|o| o["name"].as_str() == Some("Покупка за марж - без данъчен документ") && o["extra_code"].as_i64() == Some(30)));
+    assert!(items.iter().any(|o| o["name"].as_str() == Some("Продажба по режим на маржа - износ (чл.146)") && o["vat_code"].as_i64() == Some(10)));
+    let sales20 = items.iter().find(|o| o["name"].as_str() == Some("Продажби 20%")).expect("продажби 20");
+    assert_eq!(sales20["rate"].as_str(), Some("20"));
+    assert_eq!(sales20["rate_locked"].as_bool(), Some(true));
+    // уникално име за категорията
+    let err = crate::vat_operations::create(State(f.st.clone()), f.headers.clone(), Json(json!({
+        "name": "Продажби 20%", "category": "customer", "vat_code": 1, "rate": "20",
+        "counterpart_account_id": sales20["counterpart_account_id"], "vat_account_id": sales20["vat_account_id"],
+    }))).await.expect_err("дублирано име");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    // нова операция и заключване след запис
+    let a411 = account_id(&f.st, f.company, "411").await;
+    let a4532 = account_id(&f.st, f.company, "4532").await;
+    let (code, Json(op)) = crate::vat_operations::create(State(f.st.clone()), f.headers.clone(), Json(json!({
+        "name": "Тест операция 9%", "category": "customer", "vat_code": 2, "rate": "9",
+        "counterpart_account_id": a411, "vat_account_id": a4532,
+    }))).await.expect("нова операция");
+    assert_eq!(code, axum::http::StatusCode::CREATED);
+    let oid = op["id"].as_i64().expect("id") as i32;
+    let err = crate::vat_operations::update(State(f.st.clone()), f.headers.clone(), axum::extract::Path(oid), Json(json!({"vat_code": 1}))).await.expect_err("заключен код");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    let Json(up) = crate::vat_operations::update(State(f.st.clone()), f.headers.clone(), axum::extract::Path(oid), Json(json!({"name": "Тест операция 9% — нова"}))).await.expect("име се сменя");
+    assert_eq!(up["name"].as_str(), Some("Тест операция 9% — нова"));
+    // грешна сметка за контрагента
+    let a304 = account_id(&f.st, f.company, "304").await;
+    let err = crate::vat_operations::create(State(f.st.clone()), f.headers.clone(), Json(json!({
+        "name": "Тест грешна сметка", "category": "customer", "vat_code": 1, "rate": "20",
+        "counterpart_account_id": a304, "vat_account_id": a4532,
+    }))).await.expect_err("сметка извън групата");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    // OSS операция само при включен режим и с пълен набор
+    let err = crate::vat_operations::create(State(f.st.clone()), f.headers.clone(), Json(json!({
+        "name": "OSS DE 19%", "category": "customer", "vat_code": 7, "extra_code": 33, "rate": "19",
+        "counterpart_account_id": a411, "vat_account_id": a4532, "oss_country": "DE",
+    }))).await.expect_err("изключен OSS");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    let original = oss_reset(&f).await;
+    oss_on(&f).await;
+    let Json(stt) = crate::oss::status(State(f.st.clone()), f.headers.clone()).await.expect("статус");
+    let a4534 = stt["account_id"].as_i64().expect("4534") as i32;
+    let (oc, Json(oop)) = crate::vat_operations::create(State(f.st.clone()), f.headers.clone(), Json(json!({
+        "name": "OSS DE 19% станд. - стоки", "category": "customer", "vat_code": 7, "extra_code": 33, "rate": "19",
+        "counterpart_account_id": a411, "vat_account_id": a4534,
+        "oss_country": "DE", "oss_rate_kind": "standard", "oss_supply_kind": "goods",
+    }))).await.expect("OSS операция");
+    assert_eq!(oc, axum::http::StatusCode::CREATED);
+    let ooid = oop["id"].as_i64().expect("id") as i32;
+    assert_eq!(oop["oss"].as_bool(), Some(true));
+    let err = crate::vat_operations::update(State(f.st.clone()), f.headers.clone(), axum::extract::Path(ooid), Json(json!({"rate": "20"}))).await.expect_err("OSS замразена");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    let err = crate::vat_operations::create(State(f.st.clone()), f.headers.clone(), Json(json!({
+        "name": "OSS DE 19% пак", "category": "customer", "vat_code": 7, "extra_code": 33, "rate": "19",
+        "counterpart_account_id": a411, "vat_account_id": a4534,
+        "oss_country": "DE", "oss_rate_kind": "standard", "oss_supply_kind": "goods",
+    }))).await.expect_err("дублирана OSS комбинация");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    let _ = crate::vat_operations::remove(State(f.st.clone()), f.headers.clone(), axum::extract::Path(ooid)).await;
+    let _ = crate::vat_operations::remove(State(f.st.clone()), f.headers.clone(), axum::extract::Path(oid)).await;
+    oss_restore(&f, &original).await;
+    let _ = invoice_read::exe(&f.st.db, &format!("DELETE FROM vat_operations WHERE company_id = {} AND name LIKE 'Тест%'", f.company)).await;
+    purge(&f.st).await;
+}

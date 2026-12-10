@@ -106,6 +106,7 @@ mod vat_files;
 mod vat_fmt;
 mod vat_line;
 mod vat_margin;
+mod vat_operations;
 mod journal_files;
 mod oss;
 mod oss_rates;
@@ -393,6 +394,9 @@ async fn main() {
         .route("/v1/closing-steps", get(closing::steps))
         .route("/v1/vat/margin", get(vat_margin::show).post(vat_margin::create).delete(vat_margin::delete))
         .route("/v1/vat/margin/print", get(vat_margin::print))
+        .route("/v1/vat-operations", get(vat_operations::index).post(vat_operations::create))
+        .route("/v1/vat-operations/{id}", axum::routing::patch(vat_operations::update).delete(vat_operations::remove))
+        .route("/v1/vat-operations/{id}/copy", post(vat_operations::copy))
         .route("/v1/oss/status", get(oss::status))
         .route("/v1/oss/countries", get(oss_reports::countries))
         .route("/v1/oss/quarters", get(oss::quarters))

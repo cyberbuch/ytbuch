@@ -15,6 +15,7 @@ import { SettingsClosingTab } from "../../components/SettingsClosingTab";
 import { SettingsAutomationTab } from "../../components/SettingsAutomationTab";
 import { SettingsUsersTab } from "../../components/SettingsUsersTab";
 import { SettingsCompanyTab } from "../../components/SettingsCompanyTab";
+import { SettingsVatOperationsTab } from "../../components/SettingsVatOperationsTab";
 import { SettingsSaftTab } from "../../components/SettingsSaftTab";
 import {
   EMPTY_LOC,
@@ -540,6 +541,13 @@ function SettingsInner() {
         >
           {t("settings.tab.automation")}
         </button>
+        <button
+          type="button"
+          className={`tab${tab === 8 ? " tab-active" : ""}`}
+          onClick={() => setTab(8)}
+        >
+          {t("settings.tab.vat_operations")}
+        </button>
         {showUsers && (
           <button
             type="button"
@@ -564,6 +572,8 @@ function SettingsInner() {
           onSubmit={saveCompany}
         />
       )}
+
+      {tab === 8 && <SettingsVatOperationsTab />}
 
       {tab === 1 && (
         <SettingsSaftTab

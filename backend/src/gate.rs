@@ -78,7 +78,7 @@ pub fn required_permission(method: &Method, path: &str) -> Access {
         Some("scans") => Access::Key("scans"),
         Some("journal") => Access::Key("journal"),
         Some("accounting-periods") | Some("opening-balances") | Some("closing-steps") => Access::Key("periods"),
-        Some("vat") | Some("oss") => Access::Key("vat"),
+        Some("vat") | Some("oss") | Some("vat-operations") => Access::Key("vat"),
         Some("bank-accounts") | Some("bank-transactions") | Some("bank-matching-rules") => Access::Key("banking"),
         Some("fixed-assets") | Some("fixed-asset-categories") => Access::Key("assets"),
         Some("inventory") | Some("internal-docs") | Some("material-issues") => Access::Key("stock"),
