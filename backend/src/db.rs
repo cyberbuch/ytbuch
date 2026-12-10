@@ -434,6 +434,7 @@ pub async fn migrate(db: &Client) -> DbResult<()> {
     ensure_production_line_norms(db).await?;
     ensure_recipe_kind(db).await?;
     ensure_order_kind(db).await?;
+    ensure_order_products(db).await?;
     insert_missing(
         db,
         "schema_migrations",
@@ -715,6 +716,80 @@ async fn ensure_order_kind(db: &Client) -> DbResult<()> {
                 lit(&cell_str(r, 9)),
                 lit(&cell_str(r, 10)),
                 cell_i32_at(r, 11),
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Octo няма ALTER: поръчката получава група „продукти“ (рецепта + количество),
+/// а редовете — връзка към групата. Заварените поръчки стават еднопродуктови.
+async fn ensure_order_products(db: &Client) -> DbResult<()> {
+    if query(db, "SELECT order_product_id FROM production_order_lines WHERE id = 0").await.is_ok() {
+        return Ok(());
+    }
+    exec(
+        db,
+        "CREATE TABLE IF NOT EXISTS production_order_products (id INTEGER PRIMARY KEY, order_id INTEGER, \
+         recipe_id INTEGER, product_id INTEGER, quantity VARCHAR, line_no INTEGER)",
+    )
+    .await?;
+    let orders = query(
+        db,
+        "SELECT id, recipe_id, output_product_id, quantity FROM production_orders ORDER BY id",
+    )
+    .await?;
+    let mut group_of: std::collections::HashMap<i32, i32> = std::collections::HashMap::new();
+    for o in &orders {
+        let oid = cell_i32_at(o, 0);
+        let gid = next_id(db, "production_order_products").await?;
+        exec(
+            db,
+            &format!(
+                "INSERT INTO production_order_products (id, order_id, recipe_id, product_id, quantity, line_no) \
+                 VALUES ({gid}, {oid}, {}, {}, {}, 1)",
+                cell_i32_at(o, 1),
+                cell_i32_at(o, 2),
+                lit(&cell_str(o, 3)),
+            ),
+        )
+        .await?;
+        group_of.insert(oid, gid);
+    }
+    let lines = query(
+        db,
+        "SELECT id, order_id, product_id, product_name, quantity, unit, unit_cost, amount, recipe_quantity, removed, added \
+         FROM production_order_lines ORDER BY id",
+    )
+    .await?;
+    exec(db, "DROP TABLE IF EXISTS production_order_lines").await?;
+    exec(
+        db,
+        "CREATE TABLE production_order_lines (id INTEGER PRIMARY KEY, order_id INTEGER, product_id INTEGER, \
+         product_name VARCHAR, quantity VARCHAR, unit VARCHAR, unit_cost VARCHAR, amount VARCHAR, \
+         recipe_quantity VARCHAR, removed INTEGER, added INTEGER, order_product_id INTEGER)",
+    )
+    .await?;
+    for r in &lines {
+        let oid = cell_i32_at(r, 1);
+        let gid = group_of.get(&oid).copied().unwrap_or(0);
+        exec(
+            db,
+            &format!(
+                "INSERT INTO production_order_lines (id, order_id, product_id, product_name, quantity, unit, unit_cost, amount, recipe_quantity, removed, added, order_product_id) \
+                 VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {gid})",
+                cell_i32_at(r, 0),
+                oid,
+                cell_i32_at(r, 2),
+                lit(&cell_str(r, 3)),
+                lit(&cell_str(r, 4)),
+                lit(&cell_str(r, 5)),
+                lit(&cell_str(r, 6)),
+                lit(&cell_str(r, 7)),
+                lit(&cell_str(r, 8)),
+                cell_i32_at(r, 9),
+                cell_i32_at(r, 10),
             ),
         )
         .await?;

@@ -72,89 +72,110 @@ pub(crate) async fn rewrite(db: &Db, company: i32, products: &HashMap<i32, Meta>
 }
 
 async fn rewrite_production(db: &Db, company: i32, products: &HashMap<i32, Meta>, rules: &[Rule], books: &Books, warnings: &mut Vec<String>) -> Result<(), ApiError> {
-    for order in &books.prods {
-        let Some(out) = products.get(&order.output_id) else { continue };
-        let kitting = order.kind != "production";
-        let rule = if order.kind == "kit_goods" {
-            stock_rules::pair(rules, "goods", out.inventory, out.revenue)
-        } else {
-            stock_rules::pair(rules, "production", out.inventory, out.revenue)
-        };
-        let Some(rule) = rule else {
-            warnings.push(format!("няма правило за изходния артикул {}", out.name));
-            continue;
-        };
-        if !kitting && rule.clearing_account_id <= 0 {
-            warnings.push(format!("правилото за продукция няма междинна сметка ({})", out.name));
-            continue;
+    let mut order_ids: Vec<i32> = Vec::new();
+    for p in &books.prods {
+        if !order_ids.contains(&p.order_id) {
+            order_ids.push(p.order_id);
         }
-        let out_inv = posting::by_id(db, company, out.inventory).await?;
-        let clearing = if kitting { None } else { Some(posting::by_id(db, company, rule.clearing_account_id).await?) };
+    }
+    for oid in order_ids {
+        let rows: Vec<&crate::stock_replay::ProdRow> = books.prods.iter().filter(|p| p.order_id == oid).collect();
+        let Some(first) = rows.first() else { continue };
+        let number = first.number.clone();
+        let date = first.date.clone();
         let mut ok = true;
         let mut sides = Vec::new();
         let mut total = 0i128;
-        let mut mat_total = 0i128;
-        let mut by_expense: Vec<(i32, i128)> = Vec::new();
-        let costs: Vec<&CostRow> = books.made.iter().filter(|c| c.doc == order.id).collect();
-        for cost in &costs {
-            let Some(mat) = products.get(&cost.product) else { continue };
-            if cost.cost == 0 {
-                continue;
-            }
-            let mat_rule = stock_rules::material_inventory(rules, mat.inventory);
-            let semi = pair(rules, "production", mat.inventory, mat.revenue).is_some();
-            let goods = pair(rules, "goods", mat.inventory, mat.revenue).is_some();
-            let expense = if kitting { None } else { mat_rule.filter(|r| r.offset_account_id > 0) };
-            let known = if kitting { mat_rule.is_some() || semi || goods } else { mat_rule.is_some() || semi };
-            if !known {
-                warnings.push(format!("няма правило за съставка за {}", mat.name));
-                ok = false;
-                break;
-            }
-            if !kitting && mat_rule.is_some() && expense.is_none() {
-                warnings.push(format!("правилото за материал няма разходна сметка ({})", mat.name));
-                ok = false;
-                break;
-            }
-            total = dec::add(total, cost.cost).unwrap_or(total);
-            let inv = posting::by_id(db, company, mat.inventory).await?;
-            if let Some(mr) = expense {
-                let expense = posting::by_id(db, company, mr.offset_account_id).await?;
-                sides.push(Side { account: expense.clone(), direction: "debit", amount: money(cost.cost) });
-                sides.push(Side { account: inv, direction: "credit", amount: money(cost.cost) });
-                mat_total = dec::add(mat_total, cost.cost).unwrap_or(mat_total);
-                match by_expense.iter_mut().find(|(id, _)| *id == expense.id) {
-                    Some((_, sum)) => *sum = dec::add(*sum, cost.cost).unwrap_or(*sum),
-                    None => by_expense.push((expense.id, cost.cost)),
-                }
+        let mut group_costs: Vec<(i32, Vec<CostRow>)> = Vec::new();
+        for order in &rows {
+            let Some(out) = products.get(&order.output_id) else { continue };
+            let kitting = order.kind != "production";
+            let rule = if order.kind == "kit_goods" {
+                stock_rules::pair(rules, "goods", out.inventory, out.revenue)
             } else {
-                // полуфабрикат или комплектоване: директно между складовете
-                sides.push(Side { account: out_inv.clone(), direction: "debit", amount: money(cost.cost) });
-                sides.push(Side { account: inv, direction: "credit", amount: money(cost.cost) });
+                stock_rules::pair(rules, "production", out.inventory, out.revenue)
+            };
+            let Some(rule) = rule else {
+                warnings.push(format!("няма правило за изходния артикул {}", out.name));
+                ok = false;
+                break;
+            };
+            if !kitting && rule.clearing_account_id <= 0 {
+                warnings.push(format!("правилото за продукция няма междинна сметка ({})", out.name));
+                ok = false;
+                break;
             }
+            let out_inv = posting::by_id(db, company, out.inventory).await?;
+            let clearing = if kitting { None } else { Some(posting::by_id(db, company, rule.clearing_account_id).await?) };
+            let mut mat_total = 0i128;
+            let mut by_expense: Vec<(i32, i128)> = Vec::new();
+            let costs: Vec<CostRow> = books.made.iter().filter(|c| c.doc == order.id).cloned().collect();
+            for cost in &costs {
+                let Some(mat) = products.get(&cost.product) else { continue };
+                if cost.cost == 0 {
+                    continue;
+                }
+                let mat_rule = stock_rules::material_inventory(rules, mat.inventory);
+                let semi = pair(rules, "production", mat.inventory, mat.revenue).is_some();
+                let goods = pair(rules, "goods", mat.inventory, mat.revenue).is_some();
+                let expense = if kitting { None } else { mat_rule.filter(|r| r.offset_account_id > 0) };
+                let known = if kitting { mat_rule.is_some() || semi || goods } else { mat_rule.is_some() || semi };
+                if !known {
+                    warnings.push(format!("няма правило за съставка за {}", mat.name));
+                    ok = false;
+                    break;
+                }
+                if !kitting && mat_rule.is_some() && expense.is_none() {
+                    warnings.push(format!("правилото за материал няма разходна сметка ({})", mat.name));
+                    ok = false;
+                    break;
+                }
+                total = dec::add(total, cost.cost).unwrap_or(total);
+                let inv = posting::by_id(db, company, mat.inventory).await?;
+                if let Some(mr) = expense {
+                    let expense = posting::by_id(db, company, mr.offset_account_id).await?;
+                    sides.push(Side { account: expense.clone(), direction: "debit", amount: money(cost.cost) });
+                    sides.push(Side { account: inv, direction: "credit", amount: money(cost.cost) });
+                    mat_total = dec::add(mat_total, cost.cost).unwrap_or(mat_total);
+                    match by_expense.iter_mut().find(|(id, _)| *id == expense.id) {
+                        Some((_, sum)) => *sum = dec::add(*sum, cost.cost).unwrap_or(*sum),
+                        None => by_expense.push((expense.id, cost.cost)),
+                    }
+                } else {
+                    // полуфабрикат или комплектоване: директно между складовете
+                    sides.push(Side { account: out_inv.clone(), direction: "debit", amount: money(cost.cost) });
+                    sides.push(Side { account: inv, direction: "credit", amount: money(cost.cost) });
+                }
+            }
+            if !ok {
+                break;
+            }
+            if let Some(clearing) = &clearing {
+                for (expense_id, sum) in &by_expense {
+                    let expense = posting::by_id(db, company, *expense_id).await?;
+                    sides.push(Side { account: clearing.clone(), direction: "debit", amount: money(*sum) });
+                    sides.push(Side { account: expense, direction: "credit", amount: money(*sum) });
+                }
+                if mat_total != 0 {
+                    sides.push(Side { account: out_inv.clone(), direction: "debit", amount: money(mat_total) });
+                    sides.push(Side { account: clearing.clone(), direction: "credit", amount: money(mat_total) });
+                }
+            }
+            group_costs.push((order.id, costs));
         }
         if !ok {
             continue;
         }
-        if let Some(clearing) = &clearing {
-            for (expense_id, sum) in &by_expense {
-                let expense = posting::by_id(db, company, *expense_id).await?;
-                sides.push(Side { account: clearing.clone(), direction: "debit", amount: money(*sum) });
-                sides.push(Side { account: expense, direction: "credit", amount: money(*sum) });
-            }
-            if mat_total != 0 {
-                sides.push(Side { account: out_inv.clone(), direction: "debit", amount: money(mat_total) });
-                sides.push(Side { account: clearing.clone(), direction: "credit", amount: money(mat_total) });
-            }
+        let entry = write_fresh(db, company, "production", oid, &number, &date, &format!("Производство {number}"), &sides).await?;
+        for (gid, costs) in &group_costs {
+            let refs: Vec<&CostRow> = costs.iter().collect();
+            store_prod_lines(db, *gid, &refs).await?;
         }
-        let entry = write_fresh(db, company, "production", order.id, &order.number, &order.date, &format!("Производство {}", order.number), &sides).await?;
-        store_prod_lines(db, order.id, &costs).await?;
         invoice_read::exe(
             db,
             &format!(
-                "UPDATE production_orders SET material_cost = {}, journal_entry_id = {entry} WHERE id = {}",
-                lit(&money(total)),
-                order.id
+                "UPDATE production_orders SET material_cost = {}, journal_entry_id = {entry} WHERE id = {oid}",
+                lit(&money(total))
             ),
         )
         .await?;
@@ -162,10 +183,10 @@ async fn rewrite_production(db: &Db, company: i32, products: &HashMap<i32, Meta>
     Ok(())
 }
 
-async fn store_prod_lines(db: &Db, order: i32, costs: &[&CostRow]) -> Result<(), ApiError> {
+async fn store_prod_lines(db: &Db, group: i32, costs: &[&CostRow]) -> Result<(), ApiError> {
     let lines = invoice_read::qry(
         db,
-        &format!("SELECT id, product_id FROM production_order_lines WHERE order_id = {order} ORDER BY id"),
+        &format!("SELECT id, product_id FROM production_order_lines WHERE order_product_id = {group} ORDER BY id"),
     )
     .await?;
     let mut left: Vec<CostRow> = costs.iter().map(|c| CostRow { doc: c.doc, product: c.product, qty: c.qty, cost: c.cost }).collect();

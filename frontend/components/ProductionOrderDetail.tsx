@@ -1,8 +1,8 @@
 "use client";
 
-// Преглед и производство на поръчка: корекции на фактически вложеното,
-// наличност към датата (Нужно–Налично–Липсва) и очаквана контировка.
-// Черновата се редактира; завършената поръчка е само за четене.
+// Преглед и производство на поръчка: групи продукти (рецепта + количество),
+// корекции на фактически вложеното, наличност към датата (Нужно–Налично–Липсва)
+// и очаквана контировка. Черновата се редактира; завършената е само за четене.
 
 import { useCallback, useEffect, useState } from "react";
 import { api } from "../lib/api";
@@ -33,6 +33,15 @@ export interface OrderLine {
   recipe_quantity: string;
   removed: number;
   added: number;
+  order_product_id: number;
+}
+
+export interface OrderGroup {
+  id: number;
+  recipe_id: number;
+  product_id: number;
+  quantity: string;
+  line_no: number;
 }
 
 export interface Order {
@@ -47,11 +56,13 @@ export interface Order {
   notes: string;
   material_cost: string;
   kind: string;
+  products?: OrderGroup[];
   lines?: OrderLine[];
 }
 
 interface PreviewLine {
   line_id: number;
+  order_product_id: number;
   product_id: number;
   product_name: string;
   need: string;
@@ -59,6 +70,15 @@ interface PreviewLine {
   missing: string;
   unit_cost: string;
   amount: string;
+}
+
+interface PreviewGroup {
+  order_product_id: number;
+  product_id: number;
+  product_name: string;
+  quantity: string;
+  total_cost: string;
+  unit_cost: string;
 }
 
 interface PreviewEntry {
@@ -71,6 +91,7 @@ interface PreviewEntry {
 
 interface Preview {
   lines: PreviewLine[];
+  groups: PreviewGroup[];
   total_cost: string;
   unit_cost: string;
   shortage: boolean;
@@ -106,22 +127,19 @@ interface Props {
 export function ProductionOrderDetail({ order, products, locations, onClose, onUpdated, onReload }: Props) {
   const { t } = useI18n();
   const draft = order.status === "draft";
-  const [head, setHead] = useState({
-    quantity: order.quantity,
-    location_id: order.location_id,
-    order_date: order.order_date,
-    notes: order.notes,
-  });
+  const [head, setHead] = useState({ location_id: order.location_id, order_date: order.order_date, notes: order.notes });
+  const [groups, setGroups] = useState<OrderGroup[]>(order.products ?? []);
   const [lines, setLines] = useState<OrderLine[]>(order.lines ?? []);
   const [preview, setPreview] = useState<Preview | null>(null);
   const [dirty, setDirty] = useState(false);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState("");
   const [showEntries, setShowEntries] = useState(false);
-  const [addMat, setAddMat] = useState({ product_id: 0, quantity: "1" });
+  const [addMat, setAddMat] = useState<{ gid: number; product_id: number; quantity: string }>({ gid: 0, product_id: 0, quantity: "1" });
 
   useEffect(() => {
-    setHead({ quantity: order.quantity, location_id: order.location_id, order_date: order.order_date, notes: order.notes });
+    setHead({ location_id: order.location_id, order_date: order.order_date, notes: order.notes });
+    setGroups(order.products ?? []);
     setLines(order.lines ?? []);
     setDirty(false);
     setError("");
@@ -146,12 +164,17 @@ export function ProductionOrderDetail({ order, products, locations, onClose, onU
     setError("");
     try {
       const payload = {
-        quantity: head.quantity.replace(",", "."),
         location_id: Number(head.location_id),
         order_date: head.order_date,
         notes: head.notes,
+        products: groups.map((g) => ({
+          id: g.id > 0 ? g.id : undefined,
+          recipe_id: g.recipe_id,
+          quantity: g.quantity.replace(",", "."),
+        })),
         lines: lines.map((l) => ({
           id: l.id > 0 ? l.id : undefined,
+          order_product_id: l.order_product_id,
           product_id: l.product_id,
           quantity: l.quantity.replace(",", "."),
           removed: l.removed,
@@ -159,8 +182,9 @@ export function ProductionOrderDetail({ order, products, locations, onClose, onU
       };
       const upd = await api.patch<Order>(`/v1/production-orders/${order.id}`, payload);
       onUpdated(upd);
+      setGroups(upd.products ?? []);
       setLines(upd.lines ?? []);
-      setHead({ quantity: upd.quantity, location_id: upd.location_id, order_date: upd.order_date, notes: upd.notes });
+      setHead({ location_id: upd.location_id, order_date: upd.order_date, notes: upd.notes });
       setDirty(false);
       await fetchPreview(order.id);
       return upd;
@@ -216,14 +240,15 @@ export function ProductionOrderDetail({ order, products, locations, onClose, onU
     setDirty(true);
   };
 
-  const addMaterial = () => {
+  const addMaterial = (gid: number) => {
     const p = products.find((x) => x.id === addMat.product_id);
     if (!p || num(addMat.quantity) <= 0) return;
-    if (lines.some((l) => l.product_id === p.id)) return;
+    if (lines.some((l) => l.order_product_id === gid && l.product_id === p.id)) return;
     setLines([
       ...lines,
       {
         id: 0,
+        order_product_id: gid,
         product_id: p.id,
         product_name: p.name,
         quantity: addMat.quantity.replace(",", "."),
@@ -235,12 +260,13 @@ export function ProductionOrderDetail({ order, products, locations, onClose, onU
         added: 1,
       },
     ]);
-    setAddMat({ product_id: 0, quantity: "1" });
+    setAddMat({ gid: 0, product_id: 0, quantity: "1" });
     setDirty(true);
   };
 
   const pv = (l: OrderLine): PreviewLine | undefined =>
-    preview?.lines.find((x) => (l.id > 0 ? x.line_id === l.id : x.product_id === l.product_id));
+    preview?.lines.find((x) => (l.id > 0 ? x.line_id === l.id : x.order_product_id === l.order_product_id && x.product_id === l.product_id));
+  const pg = (gid: number): PreviewGroup | undefined => preview?.groups.find((x) => x.order_product_id === gid);
 
   const invProducts = products.filter((p) => p.is_inventory);
   const shortage = preview?.shortage ?? false;
@@ -274,16 +300,8 @@ export function ProductionOrderDetail({ order, products, locations, onClose, onU
         {order.kind && order.kind !== "production" && (
           <p className="muted" style={{ margin: "6px 0 0" }}>{t("mfg.kit_hint")}</p>
         )}
-        {draft ? (
+        {draft && (
           <div className="form-grid" style={{ marginTop: 10 }}>
-            <div className="field">
-              <label className="label">{t("mfg.output")}</label>
-              <div className="input" style={{ background: "transparent" }}>{pname(products, order.output_product_id)}</div>
-            </div>
-            <div className="field">
-              <label className="label">{t("mfg.qty")} *</label>
-              <input className="input" value={head.quantity} onChange={(e) => { setHead({ ...head, quantity: e.target.value }); setDirty(true); }} />
-            </div>
             <div className="field">
               <label className="label">{t("mfg.location")} *</label>
               <select className="input" value={head.location_id} onChange={(e) => { setHead({ ...head, location_id: Number(e.target.value) }); setDirty(true); }}>
@@ -297,10 +315,6 @@ export function ProductionOrderDetail({ order, products, locations, onClose, onU
               <input className="input" type="date" value={head.order_date} onChange={(e) => { setHead({ ...head, order_date: e.target.value }); setDirty(true); }} />
             </div>
           </div>
-        ) : (
-          <p>
-            {t("mfg.output")}: {pname(products, order.output_product_id)} × {money(order.quantity)}
-          </p>
         )}
         {draft && <p className="muted" style={{ margin: "8px 0 0" }}>{t("mfg.qty_reset_hint")}</p>}
         {!draft && (
@@ -313,99 +327,137 @@ export function ProductionOrderDetail({ order, products, locations, onClose, onU
       {draft && shortage && !dirty && <div className="error-text" style={{ marginBottom: 12 }}>{t("mfg.shortage")}</div>}
       {draft && dirty && <div className="muted" style={{ marginBottom: 12 }}>{t("mfg.unsaved")}</div>}
 
-      <div className="card">
-        <div className="content table-wrap">
-          <table className="table">
-            <thead>
-              <tr>
-                <th>{t("mfg.material")}</th>
-                <th className="num">{t("mfg.norm")}</th>
-                <th className="num">{t("mfg.actual")}</th>
-                <th>{t("mfg.unit")}</th>
-                {draft && <th className="num">{t("mfg.available")}</th>}
-                {draft && <th className="num">{t("mfg.missing")}</th>}
-                <th className="num">{t("mfg.unit_cost")}</th>
-                <th className="num">{t("mfg.amount")}</th>
-                {draft && <th />}
-              </tr>
-            </thead>
-            <tbody>
-              {lines.map((l, i) => {
-                const p = pv(l);
-                const corrected = num(l.recipe_quantity) > 0 && num(l.quantity) !== num(l.recipe_quantity);
-                const missing = num(p?.missing) > 0;
-                return (
-                  <tr key={l.id > 0 ? l.id : `new-${l.product_id}`} style={l.removed ? { opacity: 0.55 } : undefined}>
-                    <td style={l.removed ? { textDecoration: "line-through" } : undefined}>
-                      {l.product_name || pname(products, l.product_id)}
-                      {l.removed ? ` (${t("mfg.removed")})` : l.added ? ` (${t("mfg.added")})` : ""}
-                    </td>
-                    <td className="num">{num(l.recipe_quantity) > 0 ? money(l.recipe_quantity) : "—"}</td>
-                    <td className="num">
-                      {draft && !l.removed ? (
-                        <input
-                          className="input"
-                          style={{ maxWidth: 110, textAlign: "right" }}
-                          value={l.quantity}
-                          onChange={(e) => setLine(i, { quantity: e.target.value })}
-                        />
-                      ) : (
-                        money(l.quantity)
-                      )}
-                      {draft && !l.removed && corrected && (
-                        <button type="button" className="btn btn-sm" style={{ marginLeft: 6 }} onClick={() => setLine(i, { quantity: l.recipe_quantity })}>
-                          {t("mfg.return_norm")}
-                        </button>
-                      )}
-                    </td>
-                    <td>{unitSymbol(l.unit)}</td>
-                    {draft && <td className="num">{p ? money(p.available) : "—"}</td>}
-                    {draft && (
-                      <td className="num" style={missing ? { color: "var(--danger, #c0392b)", fontWeight: 600 } : undefined}>
-                        {p ? money(p.missing) : "—"}
-                      </td>
-                    )}
-                    <td className="num">{money(draft ? p?.unit_cost ?? l.unit_cost : l.unit_cost)}</td>
-                    <td className="num">{money(draft ? p?.amount ?? l.amount : l.amount)}</td>
-                    {draft && (
-                      <td>
-                        {l.removed ? (
-                          <button type="button" className="btn btn-sm" onClick={() => setLine(i, { removed: 0 })}>{t("mfg.restore")}</button>
-                        ) : (
-                          <button type="button" className="btn btn-sm btn-danger" title={t("common.delete")} onClick={() => removeLine(i)}>✕</button>
-                        )}
-                      </td>
-                    )}
+      {groups.map((g) => {
+        const glines = lines.filter((l) => l.order_product_id === g.id);
+        const sum = pg(g.id);
+        return (
+          <div className="card" key={g.id > 0 ? g.id : `new-${g.recipe_id}`} style={{ marginBottom: 18 }}>
+            <div className="content" style={{ display: "flex", gap: 10, alignItems: "center", flexWrap: "wrap", paddingBottom: 6 }}>
+              <strong>{pname(products, g.product_id)}</strong>
+              {draft ? (
+                <input
+                  className="input"
+                  style={{ maxWidth: 110 }}
+                  value={g.quantity}
+                  onChange={(e) => { setGroups(groups.map((x) => (x === g ? { ...x, quantity: e.target.value } : x))); setDirty(true); }}
+                />
+              ) : (
+                <span className="muted">× {money(g.quantity)}</span>
+              )}
+              {sum && (
+                <span className="muted">
+                  {t("mfg.total_cost")}: {money(sum.total_cost)} · {t("mfg.per_unit")}: {money(sum.unit_cost)}
+                </span>
+              )}
+            </div>
+            <div className="content table-wrap">
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>{t("mfg.material")}</th>
+                    <th className="num">{t("mfg.norm")}</th>
+                    <th className="num">{t("mfg.actual")}</th>
+                    <th>{t("mfg.unit")}</th>
+                    {draft && <th className="num">{t("mfg.available")}</th>}
+                    {draft && <th className="num">{t("mfg.missing")}</th>}
+                    <th className="num">{t("mfg.unit_cost")}</th>
+                    <th className="num">{t("mfg.amount")}</th>
+                    {draft && <th />}
                   </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
-        {draft && (
-          <div className="content" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", paddingTop: 10 }}>
-            <select className="input" style={{ maxWidth: 280 }} value={addMat.product_id} onChange={(e) => setAddMat({ ...addMat, product_id: Number(e.target.value) })}>
-              <option value={0}>— {t("mfg.add_material")} —</option>
-              {invProducts
-                .filter((p) => !lines.some((l) => l.product_id === p.id))
-                .map((p) => (
-                  <option key={p.id} value={p.id}>{pname(products, p.id)}</option>
-                ))}
-            </select>
-            <input className="input" style={{ maxWidth: 100 }} value={addMat.quantity} onChange={(e) => setAddMat({ ...addMat, quantity: e.target.value })} />
-            <button type="button" className="btn btn-sm" disabled={!addMat.product_id || num(addMat.quantity) <= 0} onClick={addMaterial}>
-              + {t("mfg.add_material")}
-            </button>
+                </thead>
+                <tbody>
+                  {glines.map((l) => {
+                    const i = lines.indexOf(l);
+                    const p = pv(l);
+                    const corrected = num(l.recipe_quantity) > 0 && num(l.quantity) !== num(l.recipe_quantity);
+                    const missing = num(p?.missing) > 0;
+                    return (
+                      <tr key={l.id > 0 ? l.id : `new-${l.product_id}`} style={l.removed ? { opacity: 0.55 } : undefined}>
+                        <td style={l.removed ? { textDecoration: "line-through" } : undefined}>
+                          {l.product_name || pname(products, l.product_id)}
+                          {l.removed ? ` (${t("mfg.removed")})` : l.added ? ` (${t("mfg.added")})` : ""}
+                        </td>
+                        <td className="num">{num(l.recipe_quantity) > 0 ? money(l.recipe_quantity) : "—"}</td>
+                        <td className="num">
+                          {draft && !l.removed ? (
+                            <input
+                              className="input"
+                              style={{ maxWidth: 110, textAlign: "right" }}
+                              value={l.quantity}
+                              onChange={(e) => setLine(i, { quantity: e.target.value })}
+                            />
+                          ) : (
+                            money(l.quantity)
+                          )}
+                          {draft && !l.removed && corrected && (
+                            <button type="button" className="btn btn-sm" style={{ marginLeft: 6 }} onClick={() => setLine(i, { quantity: l.recipe_quantity })}>
+                              {t("mfg.return_norm")}
+                            </button>
+                          )}
+                        </td>
+                        <td>{unitSymbol(l.unit)}</td>
+                        {draft && <td className="num">{p ? money(p.available) : "—"}</td>}
+                        {draft && (
+                          <td className="num" style={missing ? { color: "var(--danger, #c0392b)", fontWeight: 600 } : undefined}>
+                            {p ? money(p.missing) : "—"}
+                          </td>
+                        )}
+                        <td className="num">{money(draft ? p?.unit_cost ?? l.unit_cost : l.unit_cost)}</td>
+                        <td className="num">{money(draft ? p?.amount ?? l.amount : l.amount)}</td>
+                        {draft && (
+                          <td>
+                            {l.removed ? (
+                              <button type="button" className="btn btn-sm" onClick={() => setLine(i, { removed: 0 })}>{t("mfg.restore")}</button>
+                            ) : (
+                              <button type="button" className="btn btn-sm btn-danger" title={t("common.delete")} onClick={() => removeLine(i)}>✕</button>
+                            )}
+                          </td>
+                        )}
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+            {draft && (
+              <div className="content" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", paddingTop: 10 }}>
+                <select
+                  className="input"
+                  style={{ maxWidth: 280 }}
+                  value={addMat.gid === g.id ? addMat.product_id : 0}
+                  onChange={(e) => setAddMat({ gid: g.id, product_id: Number(e.target.value), quantity: addMat.gid === g.id ? addMat.quantity : "1" })}
+                >
+                  <option value={0}>— {t("mfg.add_material")} —</option>
+                  {invProducts
+                    .filter((p) => !glines.some((l) => l.product_id === p.id))
+                    .map((p) => (
+                      <option key={p.id} value={p.id}>{pname(products, p.id)}</option>
+                    ))}
+                </select>
+                <input
+                  className="input"
+                  style={{ maxWidth: 100 }}
+                  value={addMat.gid === g.id ? addMat.quantity : "1"}
+                  onChange={(e) => setAddMat({ gid: g.id, product_id: addMat.gid === g.id ? addMat.product_id : 0, quantity: e.target.value })}
+                />
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={addMat.gid !== g.id || !addMat.product_id || num(addMat.quantity) <= 0}
+                  onClick={() => addMaterial(g.id)}
+                >
+                  + {t("mfg.add_material")}
+                </button>
+              </div>
+            )}
           </div>
-        )}
-      </div>
+        );
+      })}
 
       {draft && preview && (
         <div className="card content" style={{ marginTop: 18 }}>
           <p>
             <strong>{t("mfg.total_cost")}: {money(preview.total_cost)}</strong>
-            {" · "}
-            {t("mfg.per_unit")}: {money(preview.unit_cost)}
           </p>
           {preview.entries_note && <div className="error-text">{preview.entries_note}</div>}
           {preview.entries.length > 0 && (

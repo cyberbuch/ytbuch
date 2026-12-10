@@ -85,8 +85,7 @@ function ProductionInner() {
     lines: [{ product_id: 0, quantity: "1", unit: "", wastage_percent: "0" }] as RecipeLine[],
   });
   const [oform, setOform] = useState({
-    recipe_id: 0,
-    quantity: "1",
+    products: [{ recipe_id: 0, quantity: "1" }],
     location_id: 0,
     order_date: todayIso(),
     notes: "",
@@ -226,8 +225,9 @@ function ProductionInner() {
     setError("");
     try {
       const d = await api.post<Order>("/v1/production-orders", {
-        recipe_id: Number(oform.recipe_id),
-        quantity: oform.quantity.replace(",", "."),
+        products: oform.products
+          .filter((p) => p.recipe_id > 0)
+          .map((p) => ({ recipe_id: Number(p.recipe_id), quantity: p.quantity.replace(",", ".") })),
         location_id: Number(oform.location_id),
         order_date: oform.order_date,
         notes: oform.notes,
@@ -311,7 +311,7 @@ function ProductionInner() {
         {tab === "recipes" ? (
           <button className="btn btn-primary" onClick={() => void openRecipe()}>{t("mfg.new_recipe")}</button>
         ) : (
-          <button className="btn btn-primary" onClick={() => { setOform({ recipe_id: recipes.find((r) => r.is_active !== 0)?.id ?? 0, quantity: "1", location_id: locations[0]?.id ?? 0, order_date: todayIso(), notes: "" }); setOrderModal(true); }}>{t("mfg.new_order")}</button>
+          <button className="btn btn-primary" onClick={() => { setOform({ products: [{ recipe_id: recipes.find((r) => r.is_active !== 0)?.id ?? 0, quantity: "1" }], location_id: locations[0]?.id ?? 0, order_date: todayIso(), notes: "" }); setOrderModal(true); }}>{t("mfg.new_order")}</button>
         )}
       </div>
       <p className="muted" style={{ margin: "0 0 12px" }}>{t("mfg.hint")}</p>
@@ -540,20 +540,48 @@ function ProductionInner() {
           <div className="card modal" style={{ maxWidth: 520 }} onClick={(e) => e.stopPropagation()}>
             <h2 className="modal-title">{t("mfg.new_order")}</h2>
             <form onSubmit={(e) => void saveOrder(e)}>
-              <div className="field">
-                <label className="label">{t("mfg.recipe")} *</label>
-                <select className="input" required value={oform.recipe_id} onChange={(e) => setOform({ ...oform, recipe_id: Number(e.target.value) })}>
-                  <option value={0}>—</option>
-                  {recipes.filter((r) => r.is_active !== 0).map((r) => (
-                    <option key={r.id} value={r.id}>{r.code ? `${r.code} ` : ""}{r.name} · {t(`mfg.kind.${r.kind || "production"}`)}</option>
+              <h3 className="section-title">{t("mfg.products")}</h3>
+              <table className="table">
+                <thead>
+                  <tr>
+                    <th>{t("mfg.recipe")} *</th>
+                    <th className="num">{t("mfg.qty")} *</th>
+                    <th />
+                  </tr>
+                </thead>
+                <tbody>
+                  {oform.products.map((p, i) => (
+                    <tr key={i}>
+                      <td>
+                        <select className="input" required value={p.recipe_id} onChange={(e) => {
+                          const products = oform.products.slice();
+                          products[i] = { ...p, recipe_id: Number(e.target.value) };
+                          setOform({ ...oform, products });
+                        }}>
+                          <option value={0}>—</option>
+                          {recipes.filter((r) => r.is_active !== 0).map((r) => (
+                            <option key={r.id} value={r.id}>{r.code ? `${r.code} ` : ""}{r.name} · {t(`mfg.kind.${r.kind || "production"}`)}</option>
+                          ))}
+                        </select>
+                      </td>
+                      <td>
+                        <input className="input" required value={p.quantity} onChange={(e) => {
+                          const products = oform.products.slice();
+                          products[i] = { ...p, quantity: e.target.value };
+                          setOform({ ...oform, products });
+                        }} />
+                      </td>
+                      <td>
+                        <button type="button" className="btn btn-sm btn-danger" disabled={oform.products.length <= 1} onClick={() => setOform({ ...oform, products: oform.products.filter((_, j) => j !== i) })}>−</button>
+                      </td>
+                    </tr>
                   ))}
-                </select>
-              </div>
-              <div className="field">
-                <label className="label">{t("mfg.qty")} *</label>
-                <input className="input" required value={oform.quantity} onChange={(e) => setOform({ ...oform, quantity: e.target.value })} />
-              </div>
-              <div className="field">
+                </tbody>
+              </table>
+              <button type="button" className="btn btn-sm" onClick={() => setOform({ ...oform, products: [...oform.products, { recipe_id: 0, quantity: "1" }] })}>
+                + {t("mfg.add_product")}
+              </button>
+              <div className="field" style={{ marginTop: 12 }}>
                 <label className="label">{t("mfg.location")} *</label>
                 <select className="input" required value={oform.location_id} onChange={(e) => setOform({ ...oform, location_id: Number(e.target.value) })}>
                   <option value={0}>—</option>
@@ -568,7 +596,7 @@ function ProductionInner() {
               </div>
               <div className="form-actions">
                 <button type="button" className="btn" onClick={() => setOrderModal(false)}>{t("common.cancel")}</button>
-                <button className="btn btn-primary" type="submit" disabled={saving || !oform.recipe_id || !oform.location_id}>{t("common.save")}</button>
+                <button className="btn btn-primary" type="submit" disabled={saving || !oform.products.some((p) => p.recipe_id > 0) || !oform.location_id}>{t("common.save")}</button>
               </div>
             </form>
           </div>

@@ -384,10 +384,42 @@ fn collect_moves(s: &Snap, from: &str, to: &str) -> Vec<Move> {
         if !keep(&o.date) {
             continue;
         }
-        if o.output_product_id > 0 {
-            if let Some(p) = prod.get(&o.output_product_id) {
+        let groups = s.prod_groups.get(&o.id).cloned().unwrap_or_default();
+        let glines = s.prod_lines.get(&o.id).cloned().unwrap_or_default();
+        if groups.is_empty() {
+            if o.output_product_id > 0 {
+                if let Some(p) = prod.get(&o.output_product_id) {
+                    let acc = acc_of(p.inv_acc);
+                    let q = or_text(&o.quantity, "0");
+                    if p.inventory && !acc.is_empty() && dec::or0(&q) > 0 {
+                        moves.push(Move {
+                            reference: clip(&o.number, 35),
+                            date: day(&o.date),
+                            mtype: "20",
+                            doc_type: "ПР".into(),
+                            doc_number: clip(&o.number, 35),
+                            lines: vec![MoveLine {
+                                no: 1,
+                                account: acc,
+                                txn: if o.journal_id > 0 { o.journal_id } else { o.id },
+                                customer: "0".into(),
+                                supplier: "0".into(),
+                                product: clip(&p.code, 70),
+                                qty: q,
+                                uom: unit_code(&p.unit),
+                                value: o.cost,
+                                subtype: "Производство".into(),
+                            }],
+                        });
+                    }
+                }
+            }
+        } else {
+            for g in &groups {
+                let Some(p) = prod.get(&g.product_id) else { continue };
                 let acc = acc_of(p.inv_acc);
-                let q = or_text(&o.quantity, "0");
+                let q = or_text(&g.quantity, "0");
+                let value: i128 = glines.iter().filter(|l| l.order_product_id == g.id).map(|l| l.amount).sum();
                 if p.inventory && !acc.is_empty() && dec::or0(&q) > 0 {
                     moves.push(Move {
                         reference: clip(&o.number, 35),
@@ -404,7 +436,7 @@ fn collect_moves(s: &Snap, from: &str, to: &str) -> Vec<Move> {
                             product: clip(&p.code, 70),
                             qty: q,
                             uom: unit_code(&p.unit),
-                            value: o.cost,
+                            value,
                             subtype: "Производство".into(),
                         }],
                     });

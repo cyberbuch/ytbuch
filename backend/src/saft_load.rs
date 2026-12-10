@@ -213,11 +213,20 @@ pub struct ProdOrder {
     pub cost: i128,
 }
 
+#[derive(Clone)]
 pub struct ProdLine {
     pub product_id: i32,
     pub quantity: String,
     pub unit: String,
     pub amount: i128,
+    pub order_product_id: i32,
+}
+
+#[derive(Clone)]
+pub struct ProdGroup {
+    pub id: i32,
+    pub product_id: i32,
+    pub quantity: String,
 }
 
 pub struct Idoc {
@@ -254,6 +263,7 @@ pub struct Snap {
     pub mat_lines: HashMap<i32, Vec<MatLine>>,
     pub prod_orders: Vec<ProdOrder>,
     pub prod_lines: HashMap<i32, Vec<ProdLine>>,
+    pub prod_groups: HashMap<i32, Vec<ProdGroup>>,
     pub idocs: Vec<Idoc>,
     pub idoc_lines: HashMap<i32, Vec<IdocLine>>,
 }
@@ -601,7 +611,7 @@ pub async fn load(db: &Db, company_id: i32) -> Result<Snap, ApiError> {
     .await?;
     let prows = db
         .query(
-            "SELECT order_id, product_id, quantity, unit, amount FROM production_order_lines WHERE COALESCE(removed, 0) = 0 ORDER BY id",
+            "SELECT order_id, product_id, quantity, unit, amount, order_product_id FROM production_order_lines WHERE COALESCE(removed, 0) = 0 ORDER BY id",
         )
         .await
         .map_err(db_err)?;
@@ -612,6 +622,19 @@ pub async fn load(db: &Db, company_id: i32) -> Result<Snap, ApiError> {
             quantity: cell_str(r, 2),
             unit: cell_str(r, 3),
             amount: money_of(&cell_str(r, 4)),
+            order_product_id: cell_i32_at(r, 5),
+        });
+    }
+    let grows = db
+        .query("SELECT order_id, id, product_id, quantity FROM production_order_products ORDER BY line_no, id")
+        .await
+        .map_err(db_err)?;
+    let mut prod_groups: HashMap<i32, Vec<ProdGroup>> = HashMap::new();
+    for r in &grows {
+        prod_groups.entry(cell_i32_at(r, 0)).or_default().push(ProdGroup {
+            id: cell_i32_at(r, 1),
+            product_id: cell_i32_at(r, 2),
+            quantity: cell_str(r, 3),
         });
     }
     let idocs = map_rows(
@@ -660,6 +683,7 @@ pub async fn load(db: &Db, company_id: i32) -> Result<Snap, ApiError> {
         mat_lines,
         prod_orders,
         prod_lines,
+        prod_groups,
         idocs,
         idoc_lines,
     })

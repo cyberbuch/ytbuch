@@ -93,6 +93,8 @@ export const enA = {
   "mfg.activate": "Activate",
   "mfg.deactivate": "Deactivate",
   "mfg.kit_hint": "Kitting bypasses expense accounts — entries go directly between warehouses.",
+  "mfg.add_product": "Add product",
+  "mfg.products": "Products",
   "nav.journal": "Journal",
   "nav.reports": "Reports",
   "nav.opening_balances": "Opening balances",

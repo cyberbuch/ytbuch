@@ -74,6 +74,7 @@ pub(crate) struct State {
 
 pub(crate) struct ProdRow {
     pub(crate) id: i32,
+    pub(crate) order_id: i32,
     pub(crate) number: String,
     pub(crate) output_id: i32,
     pub(crate) date: String,
@@ -99,7 +100,7 @@ enum Mv {
     In { product: i32, qty: i128, unit: i128, loc: i32, inv: i32, line: i32, date: String, doc: String },
     Out { product: i32, qty: i128, loc: i32, date: String, doc: String, reason: String, sale: bool, bucket: i32 },
     Move { product: i32, qty: i128, from: i32, to: i32, date: String, doc: String },
-    Make { product: i32, qty: i128, loc: i32, date: String, doc: String, order: i32, kind: String },
+    Make { product: i32, qty: i128, loc: i32, date: String, doc: String, order: i32, order_id: i32, kind: String },
 }
 
 struct Item {
@@ -140,7 +141,7 @@ pub(crate) async fn states_before_production(db: &Db, company: i32, date: &str, 
     load_issues(db, company, &products, &mut items, &mut dates).await?;
     let (year, fy) = fy_start(date, start_month);
     load_opening(db, company, year, &fy, &products, &mut items).await?;
-    let cutoff = order_id as i64 * 1000;
+    let cutoff = order_id as i64 * 100_000;
     items.retain(|it| {
         if it.date.as_str() < fy.as_str() || it.date.as_str() > date {
             return false;
@@ -290,9 +291,10 @@ fn books_with(mut books: Books, items: &[Item]) -> Books {
     let mut seen_u = HashSet::new();
     for it in items {
         match &it.mv {
-            Mv::Make { order, product, date, doc, kind, .. } if seen_p.insert(*order) => {
+            Mv::Make { order, order_id, product, date, doc, kind, .. } if seen_p.insert(*order) => {
                 books.prods.push(ProdRow {
                     id: *order,
+                    order_id: *order_id,
                     number: doc.clone(),
                     output_id: *product,
                     date: date.clone(),
@@ -662,43 +664,55 @@ async fn load_production(db: &Db, company: i32, products: &HashMap<i32, Meta>, i
     for r in &orders {
         let id = cell_i32_at(r, 0);
         let number = cell_str(r, 1);
-        let output = cell_i32_at(r, 2);
-        let q = dec::or0(&cell_str(r, 3));
         let loc = cell_i32_at(r, 4);
         let date = cell_str(r, 5);
-        let lines = invoice_read::qry(
+        let kind = cell_str(r, 6);
+        let groups = invoice_read::qry(
             db,
-            &format!("SELECT product_id, quantity FROM production_order_lines WHERE order_id = {id} AND COALESCE(removed, 0) = 0 ORDER BY id"),
+            &format!(
+                "SELECT id, product_id, quantity, line_no FROM production_order_products WHERE order_id = {id} ORDER BY line_no, id"
+            ),
         )
         .await?;
-        for (i, line) in lines.iter().enumerate() {
-            let pid = cell_i32_at(line, 0);
-            let lq = dec::or0(&cell_str(line, 1));
-            if !keep(products, pid) || lq <= 0 {
-                continue;
+        for g in &groups {
+            let gid = cell_i32_at(g, 0);
+            let output = cell_i32_at(g, 1);
+            let q = dec::or0(&cell_str(g, 2));
+            let base = id as i64 * 100_000 + cell_i32_at(g, 3) as i64 * 1000;
+            let lines = invoice_read::qry(
+                db,
+                &format!("SELECT product_id, quantity FROM production_order_lines WHERE order_product_id = {gid} AND COALESCE(removed, 0) = 0 ORDER BY id"),
+            )
+            .await?;
+            for (i, line) in lines.iter().enumerate() {
+                let pid = cell_i32_at(line, 0);
+                let lq = dec::or0(&cell_str(line, 1));
+                if !keep(products, pid) || lq <= 0 {
+                    continue;
+                }
+                push_item(
+                    items,
+                    dates,
+                    &date,
+                    3,
+                    base + i as i64,
+                    Mv::Out { product: pid, qty: lq, loc, date: date.clone(), doc: number.clone(), reason: "production".into(), sale: false, bucket: gid },
+                );
             }
-            push_item(
-                items,
-                dates,
-                &date,
-                3,
-                id as i64 * 1000 + i as i64,
-                Mv::Out { product: pid, qty: lq, loc, date: date.clone(), doc: number.clone(), reason: "production".into(), sale: false, bucket: id },
-            );
-        }
-        if keep(products, output) && q > 0 {
-            // Същият ранг като изписването, но seq след редовете на поръчката:
-            // движенията на една поръчка са непрекъснати и по-ранна поръчка
-            // от същия ден заприхождава полуфабриката преди следващата да я вложи.
-            push_item(
-                items,
-                dates,
-                &date,
-                3,
-                id as i64 * 1000 + 999,
-                Mv::Make { product: output, qty: q, loc, date: date.clone(), doc: number.clone(), order: id, kind: cell_str(r, 6) },
-            );
-            meta.push(ProdRow { id, number, output_id: output, date, kind: cell_str(r, 6) });
+            if keep(products, output) && q > 0 {
+                // Същият ранг като изписването, но seq след редовете на групата:
+                // движенията на една поръчка са непрекъснати и по-ранна поръчка
+                // от същия ден заприхождава полуфабриката преди следващата да я вложи.
+                push_item(
+                    items,
+                    dates,
+                    &date,
+                    3,
+                    base + 999,
+                    Mv::Make { product: output, qty: q, loc, date: date.clone(), doc: number.clone(), order: gid, order_id: id, kind: kind.clone() },
+                );
+                meta.push(ProdRow { id: gid, order_id: id, number: number.clone(), output_id: output, date: date.clone(), kind: kind.clone() });
+            }
         }
     }
     Ok(meta)

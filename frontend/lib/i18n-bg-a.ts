@@ -95,6 +95,8 @@ export const bgA = {
   "mfg.activate": "Активирай",
   "mfg.deactivate": "Деактивирай",
   "mfg.kit_hint": "Комплектоването не минава през разходни сметки — статиите са директно между складовете.",
+  "mfg.add_product": "Добави продукт",
+  "mfg.products": "Продукти",
   "nav.journal": "Дневник",
   "nav.reports": "Справки",
   "nav.opening_balances": "Начални салда",

@@ -169,7 +169,59 @@ CREATE TABLE IF NOT EXISTS production_order_lines (
     amount VARCHAR,
     recipe_quantity VARCHAR,
     removed INTEGER,
-    added INTEGER
+    added INTEGER,
+    order_product_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS production_order_products (
+    id INTEGER PRIMARY KEY,
+    order_id INTEGER,
+    recipe_id INTEGER,
+    product_id INTEGER,
+    quantity VARCHAR,
+    line_no INTEGER
+);
+CREATE TABLE IF NOT EXISTS mfg_cards (
+    id INTEGER PRIMARY KEY,
+    company_id INTEGER,
+    name VARCHAR,
+    kind VARCHAR,
+    account_id INTEGER,
+    mat_account_id INTEGER,
+    services_account_id INTEGER,
+    depreciation_account_id INTEGER,
+    wages_account_id INTEGER,
+    insurance_account_id INTEGER,
+    taxes_account_id INTEGER,
+    other_account_id INTEGER,
+    is_active INTEGER
+);
+CREATE TABLE IF NOT EXISTS mfg_card_products (
+    id INTEGER PRIMARY KEY,
+    card_id INTEGER,
+    recipe_id INTEGER,
+    product_id INTEGER,
+    coefficient VARCHAR
+);
+CREATE TABLE IF NOT EXISTS mfg_overhead (
+    id INTEGER PRIMARY KEY,
+    company_id INTEGER,
+    accumulate_account_id INTEGER,
+    mat_account_id INTEGER,
+    services_account_id INTEGER,
+    depreciation_account_id INTEGER,
+    wages_account_id INTEGER,
+    insurance_account_id INTEGER,
+    taxes_account_id INTEGER,
+    other_account_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS mfg_monthly (
+    id INTEGER PRIMARY KEY,
+    company_id INTEGER,
+    month VARCHAR,
+    status VARCHAR,
+    data VARCHAR,
+    journal_entry_id INTEGER,
+    total_cost VARCHAR
 );
 CREATE TABLE IF NOT EXISTS dividend_distributions (
     id INTEGER PRIMARY KEY,
