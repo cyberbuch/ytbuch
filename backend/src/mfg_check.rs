@@ -1179,6 +1179,20 @@ async fn mfg_copy_unpost_print_files() {
     .expect("pdf");
     assert_eq!(resp.status(), StatusCode::OK);
     assert_eq!(resp.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some("application/pdf"));
+    for (fmt, mime) in [("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"), ("odt", "application/vnd.oasis.opendocument.text")] {
+        let r = crate::mfg_print::print(
+            State(f.st.clone()),
+            f.headers.clone(),
+            Path(oid),
+            axum::extract::Query(crate::mfg_print::Q { format: Some(fmt.into()) }),
+        )
+        .await
+        .expect("office");
+        assert_eq!(r.status(), StatusCode::OK);
+        assert_eq!(r.headers().get(axum::http::header::CONTENT_TYPE).and_then(|v| v.to_str().ok()), Some(mime));
+        let b = axum::body::to_bytes(r.into_body(), 1_000_000).await.unwrap();
+        assert!(b.starts_with(b"PK"), "{fmt} трябва да е zip пакет");
+    }
     // файлове
     use base64::Engine;
     let data = base64::engine::general_purpose::STANDARD.encode(b"%PDF-1.4 test");
