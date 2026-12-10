@@ -56,6 +56,7 @@ services:
       - "127.0.0.1:8092:8092"
     volumes:
       - ydb-backup:/ydb-backup:ro
+      - ytbuch-uploads:/uploads
     depends_on:
       yottadb:
         condition: service_healthy
@@ -92,3 +93,4 @@ services:
 volumes:
   ydb-data:
   ydb-backup:
+  ytbuch-uploads:

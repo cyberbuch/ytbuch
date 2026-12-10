@@ -480,7 +480,9 @@ async fn main() {
         .route("/v1/production-orders/{id}/print", get(mfg_print::print))
         .route(
             "/v1/production-orders/{id}/files",
-            get(mfg_files::list).post(mfg_files::upload.layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))),
+            get(mfg_files::list)
+                .post(mfg_files::upload)
+                .layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024)),
         )
         .route(
             "/v1/production-orders/{id}/files/{fid}",

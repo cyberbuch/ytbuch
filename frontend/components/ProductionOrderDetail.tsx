@@ -5,7 +5,7 @@
 // и очаквана контировка. Черновата се редактира; завършената е само за четене.
 
 import { useCallback, useEffect, useState } from "react";
-import { api } from "../lib/api";
+import { api, API_BASE, getToken } from "../lib/api";
 import { formatBgDate } from "../lib/dates";
 import { CompanyLocation } from "../lib/locations";
 import { useI18n } from "./I18nProvider";
@@ -136,6 +136,104 @@ export function ProductionOrderDetail({ order, products, locations, onClose, onU
   const [error, setError] = useState("");
   const [showEntries, setShowEntries] = useState(false);
   const [addMat, setAddMat] = useState<{ gid: number; product_id: number; quantity: string }>({ gid: 0, product_id: 0, quantity: "1" });
+  const [files, setFiles] = useState<{ id: number; name: string; mime: string; size: number }[]>([]);
+
+  const loadFiles = useCallback(async (id: number) => {
+    try {
+      const r = await api.get<{ items: { id: number; name: string; mime: string; size: number }[] }>(`/v1/production-orders/${id}/files`);
+      setFiles(r.items);
+    } catch {
+      setFiles([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadFiles(order.id);
+  }, [order.id, loadFiles]);
+
+  const attach = async (file: File) => {
+    setError("");
+    const data = await new Promise<string>((resolve, reject) => {
+      const r = new FileReader();
+      r.onload = () => resolve(String(r.result).split(",")[1] ?? "");
+      r.onerror = () => reject(new Error("файлът не се чете"));
+      r.readAsDataURL(file);
+    });
+    try {
+      await api.post(`/v1/production-orders/${order.id}/files`, { name: file.name, data });
+      await loadFiles(order.id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const blobFetch = async (path: string): Promise<Blob> => {
+    const res = await fetch(`${API_BASE}${path}`, { headers: { Authorization: `Bearer ${getToken()}` } });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return res.blob();
+  };
+
+  const download = async (fid: number, name: string) => {
+    try {
+      const blob = await blobFetch(`/v1/production-orders/${order.id}/files/${fid}`);
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = name;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const printPdf = async () => {
+    try {
+      const blob = await blobFetch(`/v1/production-orders/${order.id}/print?format=pdf`);
+      const url = URL.createObjectURL(blob);
+      window.open(url, "_blank");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const delFile = async (fid: number) => {
+    try {
+      await api.del(`/v1/production-orders/${order.id}/files/${fid}`);
+      await loadFiles(order.id);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const copyOrder = async () => {
+    setSaving(true);
+    setError("");
+    try {
+      const n = await api.post<Order>(`/v1/production-orders/${order.id}/copy`);
+      onUpdated(n);
+      await onReload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const unpost = async () => {
+    if (!window.confirm(t("common.confirmDelete"))) return;
+    setSaving(true);
+    setError("");
+    try {
+      const n = await api.post<Order>(`/v1/production-orders/${order.id}/unpost`);
+      onUpdated(n);
+      await onReload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
 
   useEffect(() => {
     setHead({ location_id: order.location_id, order_date: order.order_date, notes: order.notes });
@@ -279,6 +377,8 @@ export function ProductionOrderDetail({ order, products, locations, onClose, onU
         </h1>
         <div className="icon-actions">
           <button className="btn" onClick={onClose}>{t("common.back")}</button>
+          <button className="btn" disabled={saving} onClick={() => void printPdf()}>{t("mfg.print")}</button>
+          <button className="btn" disabled={saving} onClick={() => void copyOrder()}>{t("mfg.copy_order")}</button>
           {draft && (
             <>
               <button className="btn" disabled={saving} onClick={() => void save()}>{t("mfg.save_draft")}</button>
@@ -287,6 +387,9 @@ export function ProductionOrderDetail({ order, products, locations, onClose, onU
               </button>
               <button className="btn btn-danger" disabled={saving} onClick={() => void del()}>{t("common.delete")}</button>
             </>
+          )}
+          {!draft && (
+            <button className="btn btn-danger" disabled={saving} onClick={() => void unpost()}>{t("mfg.unpost")}</button>
           )}
         </div>
       </div>
@@ -491,6 +594,42 @@ export function ProductionOrderDetail({ order, products, locations, onClose, onU
           )}
         </div>
       )}
+      <div className="card content" style={{ marginTop: 18 }}>
+        <h3 className="section-title">{t("mfg.files")}</h3>
+        {files.length === 0 ? (
+          <div className="muted">{t("common.empty")}</div>
+        ) : (
+          <table className="table">
+            <tbody>
+              {files.map((f) => (
+                <tr key={f.id}>
+                  <td>{f.name}</td>
+                  <td className="num">{(f.size / 1024).toFixed(0)} KB</td>
+                  <td>
+                    <div className="icon-actions">
+                      <button type="button" className="btn btn-sm" onClick={() => void download(f.id, f.name)}>{t("mfg.download")}</button>
+                      <button type="button" className="btn btn-sm btn-danger" onClick={() => void delFile(f.id)}>✕</button>
+                    </div>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        )}
+        <label className="btn btn-sm" style={{ marginTop: 10, display: "inline-block" }}>
+          + {t("mfg.attach")}
+          <input
+            type="file"
+            accept=".pdf,.jpg,.jpeg,.png,.xls,.xlsx,.doc,.docx"
+            style={{ display: "none" }}
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void attach(f);
+              e.target.value = "";
+            }}
+          />
+        </label>
+      </div>
     </div>
   );
 }

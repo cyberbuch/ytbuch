@@ -1022,6 +1022,8 @@ async fn mfg_monthly_cards_and_run() {
 async fn mfg_copy_unpost_print_files() {
     let _lock = crate::fiscal_check::LOCK.lock().await;
     let Some(f) = fixture().await else { return };
+    let updir = std::env::temp_dir().join("ytbuch-uploads-test");
+    std::env::set_var("YTBUCH_UPLOAD_DIR", &updir);
     let o = create_order(&f, "2").await;
     let oid = o["id"].as_i64().expect("id") as i32;
     confirm(&f, oid).await.expect("производство");
