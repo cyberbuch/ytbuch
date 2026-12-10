@@ -108,6 +108,8 @@ mod vat_line;
 mod vat_margin;
 mod journal_files;
 mod oss;
+mod oss_rates;
+mod oss_reports;
 
 #[cfg(test)]
 mod fiscal_check;
@@ -388,6 +390,13 @@ async fn main() {
         .route("/v1/vat/margin", get(vat_margin::show).post(vat_margin::create).delete(vat_margin::delete))
         .route("/v1/vat/margin/print", get(vat_margin::print))
         .route("/v1/oss/status", get(oss::status))
+        .route("/v1/oss/countries", get(oss_reports::countries))
+        .route("/v1/oss/reports", get(oss_reports::index).post(oss_reports::create))
+        .route("/v1/oss/reports/{id}", get(oss_reports::show).patch(oss_reports::update).delete(oss_reports::remove))
+        .route("/v1/oss/reports/{id}/preview", get(oss_reports::preview))
+        .route("/v1/oss/reports/{id}/create", post(oss_reports::confirm))
+        .route("/v1/oss/reports/{id}/copy", post(oss_reports::copy))
+        .route("/v1/oss/reports/{id}/print", get(oss_reports::print))
         .route("/v1/journal/{id}/files", get(journal_files::list).post(journal_files::upload))
         .route("/v1/journal/{id}/files/{fid}", get(journal_files::download).delete(journal_files::delete))
         .route(

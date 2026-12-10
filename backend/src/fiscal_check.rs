@@ -263,6 +263,13 @@ async fn purge(st: &AppState) {
             let _ = invoice_read::wipe_journal(&st.db, eid).await;
         }
         let _ = invoice_read::exe(&st.db, &format!("DELETE FROM margin_protocols WHERE company_id = {company}")).await;
+        let oss = invoice_read::qry(&st.db, &format!("SELECT id FROM oss_reports WHERE company_id = {company}")).await.unwrap_or_default();
+        for r in &oss {
+            let oid = db::cell_i32(r);
+            let _ = crate::stock_journal::wipe_doc(&st.db, company, "oss_report", oid).await;
+            let _ = invoice_read::exe(&st.db, &format!("DELETE FROM oss_report_lines WHERE report_id = {oid}")).await;
+            let _ = invoice_read::exe(&st.db, &format!("DELETE FROM oss_reports WHERE id = {oid}")).await;
+        }
         let _ = invoice_read::exe(&st.db, &format!("DELETE FROM opening_balances WHERE company_id = {company} AND description = 'тест марж'")).await;
     }
 }
@@ -986,19 +993,41 @@ async fn margin_export_only_declares_without_posting() {
     purge(&f.st).await;
 }
 
-/// OSS режимът се включва от настройките на фирмата и създава сметка 4534
-/// „ДДС по OSS режим“ и контрагент „Население“.
+/// OSS тестовете започват от изключен режим и чистят следи от предишни прогони.
+async fn oss_reset(f: &Fixture) -> String {
+    let rows = invoice_read::qry(&f.st.db, &format!("SELECT settings FROM companies WHERE id = {}", f.company)).await.unwrap();
+    let original = db::cell_str(&rows[0], 0);
+    let mut obj: Value = serde_json::from_str(&original).unwrap_or(json!({}));
+    obj["oss_enabled"] = json!(false);
+    let _ = crate::companies::update(State(f.st.clone()), f.headers.clone(), axum::extract::Path(f.company), Json(json!({"settings": obj.to_string()}))).await;
+    let _ = invoice_read::exe(&f.st.db, &format!("DELETE FROM accounts WHERE company_id = {} AND number = '4534'", f.company)).await;
+    let _ = invoice_read::exe(&f.st.db, &format!("DELETE FROM counterparts WHERE company_id = {} AND name = 'Население'", f.company)).await;
+    original
+}
+
+async fn oss_restore(f: &Fixture, original: &str) {
+    let _ = invoice_read::exe(&f.st.db, &format!("DELETE FROM accounts WHERE company_id = {} AND number = '4534'", f.company)).await;
+    let _ = invoice_read::exe(&f.st.db, &format!("DELETE FROM counterparts WHERE company_id = {} AND name = 'Население'", f.company)).await;
+    let _ = invoice_read::exe(&f.st.db, &format!("UPDATE companies SET settings = {} WHERE id = {}", db::lit(original), f.company)).await;
+}
+
+async fn oss_on(f: &Fixture) {
+    let rows = invoice_read::qry(&f.st.db, &format!("SELECT settings FROM companies WHERE id = {}", f.company)).await.unwrap();
+    let mut obj: Value = serde_json::from_str(&db::cell_str(&rows[0], 0)).unwrap_or(json!({}));
+    obj["oss_enabled"] = json!(true);
+    crate::companies::update(State(f.st.clone()), f.headers.clone(), axum::extract::Path(f.company), Json(json!({"settings": obj.to_string()}))).await.expect("включване");
+}
+
+/// OSS режимът се включва от настройките и създава сметка 4534 и „Население“.
 #[tokio::test]
 async fn oss_enable_creates_account_and_population() {
     let _lock = LOCK.lock().await;
     let Some(f) = fixture().await else { return };
-    let settings_raw = invoice_read::qry(&f.st.db, &format!("SELECT settings FROM companies WHERE id = {}", f.company)).await.unwrap();
-    let original = db::cell_str(&settings_raw[0], 0);
-    let mut obj: Value = serde_json::from_str(&original).unwrap_or(json!({}));
+    let original = oss_reset(&f).await;
     let Json(before) = crate::oss::status(State(f.st.clone()), f.headers.clone()).await.expect("статус");
     assert_eq!(before["enabled"].as_bool(), Some(false));
-    obj["oss_enabled"] = json!(true);
-    crate::companies::update(State(f.st.clone()), f.headers.clone(), axum::extract::Path(f.company), Json(json!({"settings": obj.to_string()}))).await.expect("включване");
+    assert_eq!(before["missing"].as_array().unwrap().len(), 2);
+    oss_on(&f).await;
     let Json(on) = crate::oss::status(State(f.st.clone()), f.headers.clone()).await.expect("статус 2");
     assert_eq!(on["enabled"].as_bool(), Some(true));
     let aid = on["account_id"].as_i64().expect("сметка") as i32;
@@ -1010,13 +1039,107 @@ async fn oss_enable_creates_account_and_population() {
     assert_eq!(db::cell_str(&acc[0], 1), "ДДС по OSS режим");
     let cp = invoice_read::qry(&f.st.db, &format!("SELECT name FROM counterparts WHERE id = {cid}")).await.unwrap();
     assert_eq!(db::cell_str(&cp[0], 0), "Население");
+    let mut obj: Value = serde_json::from_str(&original).unwrap_or(json!({}));
     obj["oss_enabled"] = json!(false);
     crate::companies::update(State(f.st.clone()), f.headers.clone(), axum::extract::Path(f.company), Json(json!({"settings": obj.to_string()}))).await.expect("изключване");
     let Json(off) = crate::oss::status(State(f.st.clone()), f.headers.clone()).await.expect("статус 3");
     assert_eq!(off["enabled"].as_bool(), Some(false));
     assert_eq!(off["account_id"].as_i64(), Some(aid as i64), "изключването не трие сметката");
-    let _ = invoice_read::exe(&f.st.db, &format!("DELETE FROM accounts WHERE id = {aid}")).await;
-    let _ = invoice_read::exe(&f.st.db, &format!("DELETE FROM counterparts WHERE id = {cid}")).await;
-    let _ = invoice_read::exe(&f.st.db, &format!("UPDATE companies SET settings = {} WHERE id = {}", db::lit(&original), f.company)).await;
+    oss_restore(&f, &original).await;
+    purge(&f.st).await;
+}
+
+/// OSS отчет по примера от ръководството: DE 119 EUR (19%) и PL 246 PLN
+/// (23%, курс 0.235) → Дт 411 176.81 / Кт 702 147.00 / Кт 4534 29.81.
+#[tokio::test]
+async fn oss_report_guide_example() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let original = oss_reset(&f).await;
+    oss_on(&f).await;
+    let rid = invoice_read::nid(&f.st.db, "exchange_rates").await.unwrap();
+    invoice_read::exe(&f.st.db, &format!("INSERT INTO exchange_rates (id, currency_code, rate, rate_date, created_at) VALUES ({rid}, 'PLN', '0.235', '2031-10-01', '')")).await.unwrap();
+    let body = json!({
+        "report_date": "2031-10-15",
+        "lines": [
+            {"account_number": "702", "country": "DE", "supply_kind": "goods", "rate_kind": "standard", "rate": "19", "gross": "119.00", "currency": "EUR"},
+            {"account_number": "702", "country": "PL", "supply_kind": "goods", "rate_kind": "standard", "rate": "23", "gross": "246.00", "currency": "PLN", "fx_rate": "0.235"},
+        ],
+    });
+    let (code, Json(rep)) = crate::oss_reports::create(State(f.st.clone()), f.headers.clone(), Json(body)).await.expect("чернова");
+    assert_eq!(code, axum::http::StatusCode::CREATED);
+    let id = rep["id"].as_i64().expect("id") as i32;
+    assert_eq!(rep["status"].as_str(), Some("draft"));
+    assert_eq!(rep["number"].as_str(), Some("OSS-15.10.2031"));
+    assert_eq!(rep["vat_period"].as_str(), Some("2031-10"));
+    let Json(pv) = crate::oss_reports::preview(State(f.st.clone()), f.headers.clone(), axum::extract::Path(id)).await.expect("преглед");
+    assert!(pv["errors"].as_array().unwrap().is_empty(), "{}", pv["errors"]);
+    let s = &pv["summary"];
+    assert_eq!(s["total_base"].as_str(), Some("147.00"));
+    assert_eq!(s["total_vat"].as_str(), Some("29.81"));
+    assert_eq!(s["total_gross"].as_str(), Some("176.81"));
+    let pl = s["currencies"].as_array().unwrap().iter().find(|c| c["currency"].as_str() == Some("PLN")).expect("PLN");
+    assert_eq!(pl["base"].as_str(), Some("200.00"));
+    assert_eq!(pl["vat"].as_str(), Some("46.00"));
+    let Json(done) = crate::oss_reports::confirm(State(f.st.clone()), f.headers.clone(), axum::extract::Path(id)).await.expect("създаване");
+    assert_eq!(done["status"].as_str(), Some("created"));
+    let eid = done["journal_entry_id"].as_i64().expect("контировка") as i32;
+    let jl = invoice_read::qry(&f.st.db, &format!("SELECT account_number, direction, amount FROM journal_lines WHERE entry_id = {eid} ORDER BY id")).await.unwrap();
+    let got: Vec<(String, String, String)> = jl.iter().map(|r| (db::cell_str(r, 0), db::cell_str(r, 1), db::cell_str(r, 2))).collect();
+    assert_eq!(got, vec![
+        ("411".to_string(), "debit".to_string(), "176.81".to_string()),
+        ("702".to_string(), "credit".to_string(), "147.00".to_string()),
+        ("4534".to_string(), "credit".to_string(), "29.81".to_string()),
+    ]);
+    let (_, Json(rep2)) = crate::oss_reports::create(State(f.st.clone()), f.headers.clone(), Json(json!({"report_date": "2031-10-15", "lines": [{"country": "DE", "gross": "119.00", "rate": "19"}]}))).await.expect("втора чернова");
+    let id2 = rep2["id"].as_i64().expect("id2") as i32;
+    assert_eq!(rep2["number"].as_str(), Some("OSS-15.10.2031/2"));
+    crate::oss_reports::confirm(State(f.st.clone()), f.headers.clone(), axum::extract::Path(id2)).await.expect("втори отчет");
+    let (cc, Json(cp)) = crate::oss_reports::copy(State(f.st.clone()), f.headers.clone(), axum::extract::Path(id)).await.expect("копие");
+    assert_eq!(cc, axum::http::StatusCode::CREATED);
+    assert_eq!(cp["status"].as_str(), Some("draft"));
+    let id3 = cp["id"].as_i64().expect("id3") as i32;
+    let res = crate::oss_reports::print(State(f.st.clone()), f.headers.clone(), axum::extract::Path(id), axum::extract::Query(crate::oss_reports::FormatQ { format: Some("pdf".into()) })).await.expect("печат");
+    let bytes = axum::body::to_bytes(res.into_body(), 10 * 1024 * 1024).await.unwrap();
+    assert!(bytes.starts_with(b"%PDF"));
+    assert_eq!(crate::oss_reports::remove(State(f.st.clone()), f.headers.clone(), axum::extract::Path(id)).await.unwrap(), axum::http::StatusCode::NO_CONTENT);
+    let left = invoice_read::qry(&f.st.db, &format!("SELECT id FROM journal_entries WHERE document_type = 'oss_report' AND document_id = {id}")).await.unwrap();
+    assert!(left.is_empty());
+    for rid2 in [id2, id3] {
+        let _ = crate::oss_reports::remove(State(f.st.clone()), f.headers.clone(), axum::extract::Path(rid2)).await;
+    }
+    let _ = invoice_read::exe(&f.st.db, &format!("DELETE FROM exchange_rates WHERE id = {rid}")).await;
+    oss_restore(&f, &original).await;
+    purge(&f.st).await;
+}
+
+/// Прегледът е „всичко или нищо“: грешните редове спират създаването.
+#[tokio::test]
+async fn oss_report_validation_blocks() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let original = oss_reset(&f).await;
+    let err = crate::oss_reports::create(State(f.st.clone()), f.headers.clone(), Json(json!({"report_date": "2031-10-15", "lines": [{"country": "DE", "gross": "119.00"}]}))).await.expect_err("изключен режим");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    oss_on(&f).await;
+    let (_, Json(rep)) = crate::oss_reports::create(State(f.st.clone()), f.headers.clone(), Json(json!({
+        "report_date": "2031-10-15",
+        "lines": [
+            {"account_number": "999", "country": "DE", "gross": "119.00", "rate": "19"},
+            {"country": "ZZ", "gross": "10.00", "rate": "19"},
+            {"country": "XI", "supply_kind": "services", "gross": "10.00", "rate": "20", "fx_rate": "1.17"},
+        ],
+    }))).await.expect("чернова");
+    let id = rep["id"].as_i64().expect("id") as i32;
+    let Json(pv) = crate::oss_reports::preview(State(f.st.clone()), f.headers.clone(), axum::extract::Path(id)).await.expect("преглед");
+    let msgs: Vec<&str> = pv["errors"].as_array().unwrap().iter().filter_map(|e| e["message"].as_str()).collect();
+    assert_eq!(msgs.len(), 3, "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("сметката трябва да е")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("непозната държава")), "{msgs:?}");
+    assert!(msgs.iter().any(|m| m.contains("Северна Ирландия")), "{msgs:?}");
+    let err = crate::oss_reports::confirm(State(f.st.clone()), f.headers.clone(), axum::extract::Path(id)).await.expect_err("блок");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    let _ = crate::oss_reports::remove(State(f.st.clone()), f.headers.clone(), axum::extract::Path(id)).await;
+    oss_restore(&f, &original).await;
     purge(&f.st).await;
 }
