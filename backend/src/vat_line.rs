@@ -43,6 +43,8 @@ pub struct Line {
     pub margin_excluded: bool,
     /// OSS фактурите не влизат отделно в дневника — декларират се с вид 81.
     pub oss_excluded: bool,
+    /// Всички редове са с операция „Не влиза в дневник“ (код 0).
+    pub op_excluded: bool,
 }
 
 impl Line {
@@ -62,6 +64,7 @@ impl Line {
             s_art: 0, s_svc: 0, s_69: 0, s_ex: 0, s_tri: 0,
             margin_excluded: false,
             oss_excluded: false,
+            op_excluded: false,
         }
     }
 
@@ -133,6 +136,46 @@ impl Line {
     pub fn add_oss(&mut self, base: i64) {
         self.s_tb += base;
         self.s_pers += base;
+    }
+
+    /// Покупка по код на ДДС операцията: 1 пълен ДК, 2 частичен, 3/4 без ДК,
+    /// 5 посредник в тристранна операция.
+    pub fn add_purch_code(&mut self, code: i32, base: i64, vat: i64) {
+        match code {
+            1 => {
+                self.p_fb += base;
+                self.p_fv += vat;
+            }
+            2 => {
+                self.p_pb += base;
+                self.p_pv += vat;
+            }
+            5 => self.p_vop += base,
+            _ => self.p_no += base,
+        }
+    }
+
+    /// Продажба по код на ДДС операцията (виж ръководството за ДДС операциите).
+    pub fn add_sale_code(&mut self, code: i32, base: i64, vat: i64) {
+        self.s_tb += base;
+        self.s_tv += vat;
+        match code {
+            1 => {
+                self.s_b20 += base;
+                self.s_v20 += vat;
+            }
+            2 => {
+                self.s_b9 += base;
+                self.s_v9 += vat;
+            }
+            3 | 10 => self.s_ch3 += base,
+            4 => self.s_vod += base,
+            5 => self.s_svc += base,
+            6 => self.s_69 += base,
+            7 => self.s_pers += base,
+            9 => self.s_tri += base,
+            _ => self.s_ex += base,
+        }
     }
 
     pub fn add_purch(&mut self, base: i64, vat: i64) {

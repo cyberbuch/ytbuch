@@ -663,11 +663,19 @@ async fn load_opening(db: &Db, company: i32, year: i32, fy: &str, products: &Has
     Ok(())
 }
 
+async fn base_currency(db: &Db, company: i32) -> String {
+    let rows = invoice_read::qry(db, &format!("SELECT currency FROM companies WHERE id = {company}"))
+        .await
+        .unwrap_or_default();
+    let c = rows.first().map(|r| cell_str(r, 0)).unwrap_or_default();
+    if c.trim().is_empty() { "EUR".to_string() } else { c.trim().to_ascii_uppercase() }
+}
+
 async fn load_invoices(db: &Db, company: i32, products: &HashMap<i32, Meta>, items: &mut Vec<Item>, dates: &mut Vec<String>) -> Result<(), ApiError> {
     let rows = invoice_read::qry(
         db,
         &format!(
-            "SELECT i.id, i.direction, i.issue_date, i.number, e.location_id, l.id, x.product_id, l.quantity, l.net_amount \
+            "SELECT i.id, i.direction, i.issue_date, i.number, e.location_id, l.id, x.product_id, l.quantity, l.net_amount, i.currency, e.currency_rate \
              FROM invoices i LEFT JOIN invoice_extra e ON i.id = e.id \
              INNER JOIN invoice_lines l ON l.invoice_id = i.id \
              LEFT JOIN invoice_line_extra x ON x.id = l.id \
@@ -676,6 +684,7 @@ async fn load_invoices(db: &Db, company: i32, products: &HashMap<i32, Meta>, ite
         ),
     )
     .await?;
+    let base = base_currency(db, company).await;
     for (i, r) in rows.iter().enumerate() {
         let pid = cell_i32_at(r, 6);
         if !keep(products, pid) {
@@ -686,6 +695,17 @@ async fn load_invoices(db: &Db, company: i32, products: &HashMap<i32, Meta>, ite
         if q <= 0 {
             continue;
         }
+        // складът се води в основната валута: фактура в друга валута се превалутира
+        let net = {
+            let raw = cell_str(r, 8);
+            let cur = cell_str(r, 9).trim().to_ascii_uppercase();
+            let rate = dec::or0(&cell_str(r, 10));
+            if !cur.is_empty() && cur != base && rate > 0 {
+                dec::money(dec::div(dec::or0(&raw), rate).unwrap_or(0))
+            } else {
+                raw
+            }
+        };
         let inv = cell_i32_at(r, 0);
         let doc = cell_str(r, 3);
         let loc = cell_i32_at(r, 4);
@@ -693,7 +713,7 @@ async fn load_invoices(db: &Db, company: i32, products: &HashMap<i32, Meta>, ite
         let dir = cell_str(r, 1);
         let seq = inv as i64 * 1000 + i as i64;
         if dir == "in" {
-            let unit = unit_of(dec::or0(&cell_str(r, 8)), q);
+            let unit = unit_of(dec::or0(&net), q);
             push_item(items, dates, &date, 1, seq, Mv::In { product: pid, qty: q, unit, loc, inv, line, date: date.clone(), doc });
         } else if dir == "out" {
             push_item(

@@ -145,11 +145,43 @@ fn sums(rows: &[Row]) -> (i64, i64) {
     (total, vat)
 }
 
+/// Курс към основната валута: 1_000_000, когато няма превалутиране.
+async fn fx_factor(st: &AppState, company: i32, currency: &str, rate: &str) -> i128 {
+    let cur = currency.trim().to_ascii_uppercase();
+    if cur.is_empty() {
+        return 1_000_000;
+    }
+    let rows = invoice_read::qry(&st.db, &format!("SELECT currency FROM companies WHERE id = {company}"))
+        .await
+        .unwrap_or_default();
+    let base = rows.first().map(|r| cell_str(r, 0)).unwrap_or_else(|| "EUR".into());
+    let base = if base.trim().is_empty() { "EUR".to_string() } else { base.trim().to_ascii_uppercase() };
+    if cur == base {
+        return 1_000_000;
+    }
+    let r = crate::dec::or0(rate);
+    if r <= 0 {
+        return 1_000_000;
+    }
+    crate::dec::div(crate::dec::or0("1"), r).unwrap_or(1_000_000)
+}
+
+fn conv_cents(v: i64, factor: i128) -> i64 {
+    if factor == 1_000_000 {
+        return v;
+    }
+    let d = v as i128 * 10_000;
+    let r = crate::dec::mul(d, factor).unwrap_or(d);
+    let unit = 10_000i128;
+    let rounded = if r >= 0 { (r + unit / 2) / unit } else { -((-r + unit / 2) / unit) };
+    rounded as i64
+}
+
 async fn overlay(st: &AppState, company: i32, ln: &mut Line, inv_id: i32) -> Result<(), ApiError> {
     let head = invoice_read::qry(
         &st.db,
         &format!(
-            "SELECT issue_date, direction, document_type, net_amount, vat_amount FROM invoices WHERE id = {inv_id} AND company_id = {company}"
+            "SELECT issue_date, direction, document_type, net_amount, vat_amount, currency FROM invoices WHERE id = {inv_id} AND company_id = {company}"
         ),
     )
     .await?;
@@ -162,8 +194,13 @@ async fn overlay(st: &AppState, company: i32, ln: &mut Line, inv_id: i32) -> Res
     }
     let dir = cell_str(head, 1);
     let dtype = cell_str(head, 2);
-    let inv_net = cents(&cell_str(head, 3)).unwrap_or(0);
-    let inv_vat = cents(&cell_str(head, 4)).unwrap_or(0);
+    let rate_row = invoice_read::qry(&st.db, &format!("SELECT currency_rate FROM invoice_extra WHERE id = {inv_id}"))
+        .await
+        .unwrap_or_default();
+    let rate = rate_row.first().map(|r| cell_str(r, 0)).unwrap_or_default();
+    let factor = fx_factor(st, company, &cell_str(head, 5), &rate).await;
+    let inv_net = conv_cents(cents(&cell_str(head, 3)).unwrap_or(0), factor);
+    let inv_vat = conv_cents(cents(&cell_str(head, 4)).unwrap_or(0), factor);
     let flags = invoice_read::qry(
         &st.db,
         &format!(
@@ -221,7 +258,7 @@ async fn overlay(st: &AppState, company: i32, ln: &mut Line, inv_id: i32) -> Res
     let lines = invoice_read::qry(
         &st.db,
         &format!(
-            "SELECT description, net_amount, vat_amount, vat_rate FROM invoice_lines WHERE invoice_id = {inv_id} ORDER BY id"
+            "SELECT description, net_amount, vat_amount, vat_rate, id FROM invoice_lines WHERE invoice_id = {inv_id} ORDER BY id"
         ),
     )
     .await?;
@@ -237,14 +274,31 @@ async fn overlay(st: &AppState, company: i32, ln: &mut Line, inv_id: i32) -> Res
         return Ok(());
     }
     ln.reset_amounts();
+    let mut with_op = 0;
+    let mut nonzero = 0;
     for (i, row) in lines.iter().enumerate() {
         let goods = cell_str(row, 0);
         if i == 0 && !goods.is_empty() && (dtype != "09" || vat_art.trim().is_empty()) {
             ln.goods = goods;
         }
-        let base = cents(&cell_str(row, 1)).unwrap_or(0);
-        let vat = cents(&cell_str(row, 2)).unwrap_or(0);
+        let base = conv_cents(cents(&cell_str(row, 1)).unwrap_or(0), factor);
+        let vat = conv_cents(cents(&cell_str(row, 2)).unwrap_or(0), factor);
         let rate = vat_fmt::rate_kind(&cell_str(row, 3));
+        let op_id = crate::vat_operations::line_operation(&st.db, cell_i32_at(row, 4)).await;
+        if op_id > 0 {
+            let op = crate::vat_operations::get(&st.db, company, op_id).await?;
+            let code = op["vat_code"].as_i64().unwrap_or(0) as i32;
+            with_op += 1;
+            if code != 0 {
+                nonzero += 1;
+            }
+            if ln.kind == "sales" {
+                ln.add_sale_code(code, base, vat);
+            } else {
+                ln.add_purch_code(code, base, vat);
+            }
+            continue;
+        }
         if ln.kind == "sales" {
             if dir == "in" && dtype == "09" {
                 ln.add_vop_sale(base, vat);
@@ -254,6 +308,9 @@ async fn overlay(st: &AppState, company: i32, ln: &mut Line, inv_id: i32) -> Res
         } else {
             ln.add_purch(base, vat);
         }
+    }
+    if with_op > 0 && nonzero == 0 {
+        ln.op_excluded = true;
     }
     Ok(())
 }
@@ -478,7 +535,7 @@ async fn collect(st: &AppState, company_id: i32, period: &vat_fmt::Period) -> Re
         }
         let ln = one_line(st, company_id, row, &vt).await?;
         let id = cell_i32_at(row, 0);
-        if ln.margin_excluded || ln.oss_excluded {
+        if ln.margin_excluded || ln.oss_excluded || ln.op_excluded {
             continue;
         }
         if vt == "purchase" {

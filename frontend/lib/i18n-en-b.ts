@@ -298,6 +298,8 @@ export const enB = {
   "rates.rate": "Rate per 1 EUR",
   "rates.show": "Show",
   "rates.import_daily": "Import today",
+  "rates.import_month": "Import month",
+  "rates.month_hint": "ECB allows intervals up to 90 days — import month by month (or the daily/90-day feed).",
   "rates.import_history": "Import 90 days",
   "rates.imported": "Inserted",
   "rates.updated": "Updated",

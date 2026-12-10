@@ -234,6 +234,56 @@ fn cubes(xml: &str) -> Result<Vec<(String, String, String)>, String> {
     Ok(out)
 }
 
+/// CSV от data-api.ecb.europa.eu за интервал (ЕЦБ позволява до 90 дни).
+fn csv_rates(text: &str) -> Result<Vec<(String, String, String)>, String> {
+    let mut lines = text.lines();
+    let header = lines.next().ok_or("празен отговор от ЕЦБ")?;
+    let cols: Vec<&str> = header.split(',').map(|c| c.trim().trim_matches('"')).collect();
+    let idx = |name: &str| cols.iter().position(|c| c.eq_ignore_ascii_case(name));
+    let (ic, it, iv) = match (idx("CURRENCY"), idx("TIME_PERIOD"), idx("OBS_VALUE")) {
+        (Some(a), Some(b), Some(c)) => (a, b, c),
+        _ => return Err("непознат CSV формат от ЕЦБ".into()),
+    };
+    let mut out = Vec::new();
+    for line in lines {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let f: Vec<&str> = line.split(',').map(|c| c.trim().trim_matches('"')).collect();
+        if f.len() <= ic.max(it).max(iv) {
+            continue;
+        }
+        let code = f[ic].to_ascii_uppercase();
+        let date = f[it].to_string();
+        let rate = f[iv].to_string();
+        if code.is_empty() || date.len() != 10 || rate.is_empty() {
+            continue;
+        }
+        out.push((code, rate, date));
+    }
+    if out.is_empty() {
+        return Err("няма курсове в отговора на ЕЦБ за периода".into());
+    }
+    Ok(out)
+}
+
+fn month_range(month: &str) -> Result<(String, String), ApiError> {
+    let b = month.as_bytes();
+    if month.len() != 7 || b[4] != b'-' || !b[..4].iter().all(|c| c.is_ascii_digit()) || !b[5..].iter().all(|c| c.is_ascii_digit()) {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "month трябва да е YYYY-MM"));
+    }
+    let y: i32 = month[..4].parse().unwrap_or(0);
+    let m: u32 = month[5..7].parse().unwrap_or(0);
+    if !(1..=12).contains(&m) {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "невалиден месец"));
+    }
+    let (ny, nm) = if m == 12 { (y + 1, 1) } else { (y, m + 1) };
+    let last = chrono::NaiveDate::from_ymd_opt(ny, nm, 1)
+        .and_then(|d| d.pred_opt())
+        .ok_or_else(|| api_err(StatusCode::UNPROCESSABLE_ENTITY, "невалиден месец"))?;
+    Ok((format!("{y}-{m:02}-01"), last.format("%Y-%m-%d").to_string()))
+}
+
 pub async fn import(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -241,6 +291,9 @@ pub async fn import(
 ) -> Result<Json<Value>, ApiError> {
     auth_sub(&st, &headers)?;
     let mut mode = "daily".to_string();
+    let mut month = String::new();
+    let mut from = String::new();
+    let mut to = String::new();
     if let Some(Json(value)) = body {
         if let Some(obj) = value.as_object() {
             if let Some(v) = form::str_field(obj, "mode")? {
@@ -248,25 +301,54 @@ pub async fn import(
                     mode = v.trim().to_string();
                 }
             }
+            month = form::str_field(obj, "month")?.unwrap_or_default().trim().to_string();
+            from = form::str_field(obj, "from")?.unwrap_or_default().trim().to_string();
+            to = form::str_field(obj, "to")?.unwrap_or_default().trim().to_string();
         }
     }
-    let url = if mode == "history" { HISTORY } else { DAILY };
-    if mode != "daily" && mode != "history" {
-        return Err(api_err(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "mode трябва да е daily или history",
-        ));
-    }
-    let (status, xml) = httpx::get_text(url, 40)
-        .await
-        .map_err(|_| api_err(StatusCode::BAD_GATEWAY, "ЕЦБ фидът е недостъпен"))?;
-    if status != 200 {
-        return Err(api_err(
-            StatusCode::BAD_GATEWAY,
-            format!("ЕЦБ фидът върна статус {status} — опитайте пак"),
-        ));
-    }
-    let parsed = cubes(&xml).map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?;
+    let parsed = match mode.as_str() {
+        "daily" | "history" => {
+            let url = if mode == "history" { HISTORY } else { DAILY };
+            let (status, xml) = httpx::get_text(url, 40)
+                .await
+                .map_err(|_| api_err(StatusCode::BAD_GATEWAY, "ЕЦБ фидът е недостъпен"))?;
+            if status != 200 {
+                return Err(api_err(StatusCode::BAD_GATEWAY, format!("ЕЦБ фидът върна статус {status} — опитайте пак")));
+            }
+            cubes(&xml).map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?
+        }
+        "month" | "range" => {
+            let (f, t) = if mode == "month" {
+                month_range(&month)?
+            } else {
+                if from.len() != 10 || to.len() != 10 {
+                    return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "from и to са задължителни (YYYY-MM-DD)"));
+                }
+                if from > to {
+                    return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "from трябва да е преди to"));
+                }
+                let d1 = chrono::NaiveDate::parse_from_str(&from, "%Y-%m-%d").map_err(|_| api_err(StatusCode::UNPROCESSABLE_ENTITY, "невалидна дата"))?;
+                let d2 = chrono::NaiveDate::parse_from_str(&to, "%Y-%m-%d").map_err(|_| api_err(StatusCode::UNPROCESSABLE_ENTITY, "невалидна дата"))?;
+                if (d2 - d1).num_days() > 90 {
+                    return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "ЕЦБ позволява интервал до 90 дни — импортирайте по месеци"));
+                }
+                (from.clone(), to.clone())
+            };
+            let url = format!(
+                "https://data-api.ecb.europa.eu/service/data/EXR/D..EUR.SP00.A?startPeriod={f}&endPeriod={t}&format=csvdata"
+            );
+            let (status, text) = httpx::get_text(&url, 60)
+                .await
+                .map_err(|_| api_err(StatusCode::BAD_GATEWAY, "ЕЦБ data API е недостъпен"))?;
+            if status != 200 {
+                return Err(api_err(StatusCode::BAD_GATEWAY, format!("ЕЦБ data API върна статус {status} — опитайте пак")));
+            }
+            csv_rates(&text).map_err(|e| api_err(StatusCode::BAD_GATEWAY, e))?
+        }
+        _ => {
+            return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "mode трябва да е daily, history, month или range"));
+        }
+    };
     let existing = st
         .db
         .query("SELECT id, currency_code, rate, rate_date FROM exchange_rates")
@@ -332,4 +414,30 @@ pub async fn import(
         "from_date": first,
         "to_date": last,
     })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_rates_parses_ecb_data_api() {
+        let csv = "KEY,FREQ,CURRENCY,CURRENCY_DENOM,EXR_TYPE,EXR_SUFFIX,TIME_PERIOD,OBS_VALUE,OBS_STATUS\n\
+                   EXR.D.USD.EUR.SP00.A,D,USD,EUR,SP00,A,2026-01-05,1.0823,A\n\
+                   EXR.D.PLN.EUR.SP00.A,D,PLN,EUR,SP00,A,2026-01-05,4.2735,A\n";
+        let got = csv_rates(csv).expect("parse");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], ("USD".to_string(), "1.0823".to_string(), "2026-01-05".to_string()));
+        assert_eq!(got[1].0, "PLN");
+        assert!(csv_rates("KEY,FREQ\nEXR.D.USD,EUR\n").is_err());
+    }
+
+    #[test]
+    fn month_range_covers_whole_month() {
+        assert_eq!(month_range("2026-02").unwrap(), ("2026-02-01".to_string(), "2026-02-28".to_string()));
+        assert_eq!(month_range("2024-02").unwrap(), ("2024-02-01".to_string(), "2024-02-29".to_string()));
+        assert_eq!(month_range("2026-12").unwrap(), ("2026-12-01".to_string(), "2026-12-31".to_string()));
+        assert!(month_range("2026-13").is_err());
+        assert!(month_range("202601").is_err());
+    }
 }

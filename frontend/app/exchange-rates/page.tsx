@@ -33,6 +33,10 @@ function RatesInner() {
   const [summary, setSummary] = useState("");
   const [loading, setLoading] = useState(false);
   const [importing, setImporting] = useState(false);
+  const [importMonth, setImportMonth] = useState(() => {
+    const d = new Date();
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+  });
   const [error, setError] = useState("");
 
   const load = useCallback(async (d: string) => {
@@ -54,12 +58,12 @@ function RatesInner() {
     load("");
   }, [load]);
 
-  const doImport = async (mode: "daily" | "history") => {
+  const doImport = async (mode: "daily" | "history" | "month", month?: string) => {
     setImporting(true);
     setError("");
     setSummary("");
     try {
-      const r = await api.post<ImportResult>("/v1/exchange-rates/import", { mode });
+      const r = await api.post<ImportResult>("/v1/exchange-rates/import", month ? { mode, month } : { mode });
       setSummary(
         `${t("rates.imported")}: ${r.inserted} · ${t("rates.updated")}: ${r.updated}` +
           (r.from_date ? ` · ${r.from_date} — ${r.to_date}` : "")
@@ -106,11 +110,28 @@ function RatesInner() {
           >
             {t("rates.import_history")}
           </button>
+          <input
+            className="input"
+            type="month"
+            style={{ maxWidth: 170 }}
+            value={importMonth}
+            onChange={(e) => setImportMonth(e.target.value)}
+          />
+          <button
+            className="btn btn-ghost"
+            onClick={() => doImport("month", importMonth)}
+            disabled={importing || !/^\d{4}-\d{2}$/.test(importMonth)}
+          >
+            {t("rates.import_month")}
+          </button>
         </div>
         {error && <div className="error-text" style={{ marginTop: 8 }}>{error}</div>}
         {summary && <div className="muted" style={{ marginTop: 8 }}>{summary}</div>}
         <div className="muted" style={{ marginTop: 8 }}>
           {t("rates.source")}
+        </div>
+        <div className="muted" style={{ marginTop: 4, fontSize: 12 }}>
+          {t("rates.month_hint")}
         </div>
       </div>
 

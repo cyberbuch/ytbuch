@@ -305,7 +305,7 @@ pub(crate) async fn ensure_defaults(st: &AppState, company: i32) -> Result<usize
     let a411 = account_by_number(&st.db, company, "411").await;
     let a4531 = account_by_number(&st.db, company, "4531").await;
     let a4532 = account_by_number(&st.db, company, "4532").await;
-    let a4537 = account_by_number(&st.db, company, "4537").await;
+    let a4537 = crate::invoice_post::acct_or_create(st, company, "4537", "Неизползван данъчен кредит").await?.id;
     let mut made = 0;
     let add = |name: &str, cat: &str, code: i32, extra: i32, rate: &str, cp: i32, vat: i32, proto: i32, kind: &str| -> Op {
         Op {
@@ -579,4 +579,60 @@ pub(crate) async fn invoice_operation(db: &Db, invoice_id: i32) -> i32 {
         .ok()
         .and_then(|r| r.first().map(|x| cell_i32_at(x, 0)))
         .unwrap_or(0)
+}
+
+/// Марж режимът, разпознат от операцията (белег 30).
+pub(crate) fn margin_kind_of(op: &Value) -> &'static str {
+    if op["extra_code"].as_i64() != Some(30) {
+        return "";
+    }
+    let code = op["vat_code"].as_i64().unwrap_or(-1);
+    if op["category"].as_str() == Some("supplier") {
+        match code {
+            0 => "purchase_no_doc",
+            3 => "purchase_invoice",
+            _ => "",
+        }
+    } else {
+        match code {
+            1 => "sale",
+            10 => "sale_export",
+            _ => "",
+        }
+    }
+}
+
+/// OSS маркировката, разпозната от операцията (белег 33).
+pub(crate) fn oss_mark_of(op: &Value) -> Option<crate::oss_invoice::Mark> {
+    if op["extra_code"].as_i64() != Some(33) {
+        return None;
+    }
+    Some(crate::oss_invoice::Mark {
+        country: op["oss_country"].as_str().unwrap_or("").to_string(),
+        supply_kind: op["oss_supply_kind"].as_str().unwrap_or("goods").to_string(),
+        rate_kind: op["oss_rate_kind"].as_str().unwrap_or("standard").to_string(),
+        quarter: String::new(),
+    })
+}
+
+/// Специалните режими се разпознават от операциите на редовете.
+pub(crate) async fn apply_regimes(st: &AppState, company: i32, head: &mut crate::invoices::Head, lines: &[crate::invoice_lines::NewLine]) -> Result<(), ApiError> {
+    let op_id = lines.first().map(|l| l.vat_operation_id).unwrap_or(0);
+    let op_id = if op_id > 0 { op_id } else { head.vat_operation_id };
+    if op_id <= 0 {
+        return Ok(());
+    }
+    let op = get(&st.db, company, op_id).await?;
+    if head.margin_kind.trim().is_empty() {
+        let k = margin_kind_of(&op);
+        if !k.is_empty() {
+            head.margin_kind = k.to_string();
+        }
+    }
+    if !head.oss.is_oss() {
+        if let Some(m) = oss_mark_of(&op) {
+            head.oss = m;
+        }
+    }
+    Ok(())
 }

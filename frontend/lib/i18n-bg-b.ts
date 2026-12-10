@@ -299,6 +299,8 @@ export const bgB = {
   "rates.rate": "Курс за 1 EUR",
   "rates.show": "Покажи",
   "rates.import_daily": "Импорт днешни",
+  "rates.import_month": "Импортирай месеца",
+  "rates.month_hint": "ЕЦБ позволява интервал до 90 дни — импортирайте по месеци (или дневния/90-дневния фид).",
   "rates.import_history": "Импорт 90 дни",
   "rates.imported": "Нови",
   "rates.updated": "Обновени",

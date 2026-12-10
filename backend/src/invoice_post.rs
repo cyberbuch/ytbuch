@@ -30,6 +30,9 @@ struct Jl {
     direction: &'static str,
     amount: String,
     vat_amount: String,
+    currency: String,
+    fx_quantity: String,
+    fx_rate: String,
 }
 
 struct Prod {
@@ -119,8 +122,11 @@ fn push(plan: &mut Vec<Jl>, account: Acct, direction: &'static str, amount: Stri
     plan.push(Jl {
         account,
         direction,
+        fx_quantity: amount.clone(),
         amount,
         vat_amount: vat_amount.to_string(),
+        currency: String::new(),
+        fx_rate: "1".to_string(),
     });
 }
 
@@ -184,6 +190,30 @@ async fn duty_expense_acct(st: &AppState, company: i32, inv: &Inv) -> Result<Acc
         }
     }
     acct_or_create(st, company, "609", "Други разходи").await
+}
+
+/// ДДС по сметките на операциите на редовете (без операция → стандартната).
+async fn vat_groups(st: &AppState, company: i32, inv: &Inv, lines: &[invoice_read::Line], op_id: i32, fallback: i32, force: bool) -> Result<Vec<(Acct, i64)>, ApiError> {
+    let mut out: Vec<(i32, i64)> = Vec::new();
+    for l in lines {
+        let lop = if l.vat_operation_id > 0 { l.vat_operation_id } else { op_id };
+        let acc = if !force && lop > 0 {
+            crate::vat_operations::get(&st.db, company, lop).await?["vat_account_id"].as_i64().unwrap_or(0) as i32
+        } else {
+            0
+        };
+        let acc = if acc > 0 { acc } else { fallback };
+        let v = invoice_money::cents(&amount_for_doc(&inv.document_type, &l.vat_amount)).unwrap_or(0);
+        match out.iter_mut().find(|(a, _)| *a == acc) {
+            Some((_, sum)) => *sum += v,
+            None => out.push((acc, v)),
+        }
+    }
+    let mut res = Vec::new();
+    for (acc, sum) in out {
+        res.push((acct_id(st, acc, company).await?, sum));
+    }
+    Ok(res)
 }
 
 async fn plan_for(st: &AppState, inv: &Inv) -> Result<Vec<Jl>, ApiError> {
@@ -253,8 +283,23 @@ async fn plan_for(st: &AppState, inv: &Inv) -> Result<Vec<Jl>, ApiError> {
         return Ok(plan);
     }
 
-    let a411 = crate::defaults::resolve(st, company, "customers").await?;
-    let a401 = crate::defaults::resolve(st, company, "suppliers").await?;
+    let op_id = crate::vat_operations::invoice_operation(&st.db, inv.id).await;
+    let op = if op_id > 0 {
+        Some(crate::vat_operations::get(&st.db, company, op_id).await?)
+    } else {
+        None
+    };
+    let cp_acc = op.as_ref().and_then(|o| o["counterpart_account_id"].as_i64()).unwrap_or(0);
+    let a411 = if cp_acc > 0 && inv.direction == "out" {
+        acct_id(st, cp_acc as i32, company).await?
+    } else {
+        crate::defaults::resolve(st, company, "customers").await?
+    };
+    let a401 = if cp_acc > 0 && inv.direction == "in" {
+        acct_id(st, cp_acc as i32, company).await?
+    } else {
+        crate::defaults::resolve(st, company, "suppliers").await?
+    };
     let a4531 = crate::defaults::resolve(st, company, "vat_purchase").await?;
     let oss_mark = crate::oss_invoice::load(&st.db, inv.id).await?;
     let a4532 = if oss_mark.is_oss() {
@@ -275,8 +320,11 @@ async fn plan_for(st: &AppState, inv: &Inv) -> Result<Vec<Jl>, ApiError> {
             };
             push(&mut plan, acct, "credit", net, "0");
         }
-        if vat_cents != 0 {
-            push(&mut plan, a4532, "credit", vat.clone(), &vat);
+        for (acc, sum) in vat_groups(st, company, inv, &lines, op_id, a4532.id, oss_mark.is_oss()).await? {
+            if sum != 0 {
+                let s = invoice_money::money(sum);
+                push(&mut plan, acc, "credit", s.clone(), &s);
+            }
         }
     } else {
         for line in &lines {
@@ -298,8 +346,13 @@ async fn plan_for(st: &AppState, inv: &Inv) -> Result<Vec<Jl>, ApiError> {
                 push(&mut plan, acct, "credit", net, "0");
             }
         }
-        if inv.exclude_vat == 0 && vat_cents != 0 {
-            push(&mut plan, a4531, "debit", vat.clone(), &vat);
+        if inv.exclude_vat == 0 {
+            for (acc, sum) in vat_groups(st, company, inv, &lines, op_id, a4531.id, false).await? {
+                if sum != 0 {
+                    let s = invoice_money::money(sum);
+                    push(&mut plan, acc, "debit", s.clone(), &s);
+                }
+            }
         }
         let credit_amt = if inv.exclude_vat != 0 {
             amount_for_doc(&inv.document_type, &inv.net_amount)
@@ -361,13 +414,16 @@ async fn write_journal(st: &AppState, inv: &Inv, plan: &[Jl]) -> Result<Value, A
             &st.db,
             &format!(
                 "INSERT INTO journal_lines (id, entry_id, account_id, account_number, account_name, \
-                 direction, amount, vat_amount) VALUES ({line_id}, {entry_id}, {}, {}, {}, {}, {}, {})",
+                 direction, amount, vat_amount, currency, fx_quantity, fx_rate) VALUES ({line_id}, {entry_id}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
                 jl.account.id,
                 lit(&jl.account.number),
                 lit(&jl.account.name),
                 lit(jl.direction),
                 lit(&jl.amount),
-                lit(&jl.vat_amount)
+                lit(&jl.vat_amount),
+                lit(&jl.currency),
+                lit(&jl.fx_quantity),
+                lit(&jl.fx_rate)
             ),
         )
         .await
@@ -411,6 +467,71 @@ async fn write_journal(st: &AppState, inv: &Inv, plan: &[Jl]) -> Result<Value, A
     }))
 }
 
+/// Счетоводството се води в основната валута на фирмата. Фактура в друга валута
+/// се контира по курса ѝ (ЕЦБ: единици от валутата за 1 EUR), а оригиналът се
+/// пази в currency/fx_quantity/fx_rate на реда.
+async fn to_base_currency(st: &AppState, company: i32, inv: &Inv, plan: &mut [Jl]) -> Result<(), ApiError> {
+    let rows = invoice_read::qry(&st.db, &format!("SELECT currency FROM companies WHERE id = {company}")).await?;
+    let base = rows.first().map(|r| cell_str(r, 0)).unwrap_or_else(|| "EUR".into());
+    let base = if base.trim().is_empty() { "EUR".to_string() } else { base.trim().to_ascii_uppercase() };
+    let cur = inv.currency.trim().to_ascii_uppercase();
+    if cur.is_empty() || cur == base {
+        return Ok(());
+    }
+    let rate = crate::dec::or0(&inv.currency_rate);
+    if rate <= 0 {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, format!("фактурата е в {cur} — попълнете курса към {base} (бутон „Курс от ЕЦБ“)")));
+    }
+    let fx = crate::dec::div(crate::dec::or0("1"), rate).unwrap_or(0);
+    let fx_text = crate::dec::text(fx, 6);
+    let conv = |v: &str| crate::dec::money(crate::dec::mul(crate::dec::or0(v), fx).unwrap_or(0));
+    for jl in plan.iter_mut() {
+        jl.currency = cur.clone();
+        jl.fx_rate = fx_text.clone();
+        jl.amount = conv(&jl.amount);
+        jl.vat_amount = conv(&jl.vat_amount);
+    }
+    // закръглянето може да размести баланса — поправяме го в първия ред
+    let debit: i128 = plan.iter().filter(|j| j.direction == "debit").map(|j| crate::dec::or0(&j.amount)).sum();
+    let credit: i128 = plan.iter().filter(|j| j.direction == "credit").map(|j| crate::dec::or0(&j.amount)).sum();
+    let diff = debit - credit;
+    if diff != 0 {
+        let want = if diff > 0 { "credit" } else { "debit" };
+        if let Some(jl) = plan.iter_mut().find(|j| j.direction == want) {
+            jl.amount = crate::dec::money(crate::dec::or0(&jl.amount) + diff);
+        }
+    }
+    Ok(())
+}
+
+/// Документ, който влиза в дневника, трябва да е с валиден идентификатор по ЗДДС.
+async fn check_identifier(st: &AppState, company: i32, inv: &Inv) -> Result<(), ApiError> {
+    let lines = invoice_read::lines_of(&st.db, inv.id).await?;
+    let mut enters = false;
+    let mut has_ops = false;
+    for l in &lines {
+        if l.vat_operation_id <= 0 {
+            continue;
+        }
+        has_ops = true;
+        let op = crate::vat_operations::get(&st.db, company, l.vat_operation_id).await?;
+        if op["vat_code"].as_i64().unwrap_or(0) != 0 {
+            enters = true;
+        }
+    }
+    if !has_ops || !enters {
+        return Ok(());
+    }
+    let t = &inv.document_type;
+    if t.trim().is_empty() {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, format!("осчетоводяване: видът документ „{}“ е без идентификатор, а документът влиза в дневник по ЗДДС — попълнете го във „Видове документи“", inv.number)));
+    }
+    if !crate::vat_fmt::valid_identifier(t) {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, format!("осчетоводяване: идентификаторът на вида документ ({t}) не е валиден данъчен код по ЗДДС, а документът влиза в дневника")));
+    }
+    Ok(())
+}
+
 pub(crate) async fn post_one(st: &AppState, company: i32, id: i32) -> Result<Value, ApiError> {
     let inv = invoice_read::load(&st.db, id).await?;
     invoice_read::belongs(&inv, company)?;
@@ -430,7 +551,9 @@ pub(crate) async fn post_one(st: &AppState, company: i32, id: i32) -> Result<Val
             "direction must be 'in' or 'out'",
         ));
     }
-    let plan = plan_for(st, &inv).await?;
+    check_identifier(st, company, &inv).await?;
+    let mut plan = plan_for(st, &inv).await?;
+    to_base_currency(st, company, &inv, &mut plan).await?;
     let body = write_journal(st, &inv, &plan).await?;
     stock_replay::rebuild(&st.db, company, "9999-12-31").await?;
     Ok(body)

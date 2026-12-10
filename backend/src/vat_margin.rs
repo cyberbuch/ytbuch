@@ -686,9 +686,25 @@ pub(crate) async fn unissued_117(db: &Db, company: i32, month: &str) -> Result<i
         ),
     )
     .await?;
-    let mut missing = 0i64;
-    for r in &rows {
+    let by_op = invoice_read::qry(
+        db,
+        &format!(
+            "SELECT i.id FROM invoices i, invoice_vat_operation l, vat_operations o, invoice_extra e \
+             WHERE i.id = l.id AND l.operation_id = o.id AND i.id = e.id AND i.company_id = {company} \
+             AND i.direction = 'in' AND i.status = 'posted' AND e.accounting_month = {} AND o.protocol_117 = 1",
+            lit(month)
+        ),
+    )
+    .await?;
+    let mut ids: Vec<i32> = rows.iter().map(|r| cell_i32_at(r, 0)).collect();
+    for r in &by_op {
         let id = cell_i32_at(r, 0);
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    let mut missing = 0i64;
+    for id in ids {
         let issued = invoice_read::qry(
             db,
             &format!(

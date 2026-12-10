@@ -537,6 +537,7 @@ pub async fn create(
     let (mut head, mut lines) = head_from_create(obj)?;
     crate::oss_invoice::check(crate::oss::enabled(&st.db, company).await, &head.direction, &head.accounting_month, &head.oss, Some(&lines))?;
     resolve_operations(&st, company, &mut head, &mut lines).await?;
+    crate::vat_operations::apply_regimes(&st, company, &mut head, &lines).await?;
     if head.number.is_empty() {
         head.number = next_out(&st, company, &head.document_type).await?;
     }
@@ -586,6 +587,7 @@ pub async fn update(
     crate::oss_invoice::check(crate::oss::enabled(&st.db, company).await, &head.direction, &head.accounting_month, &head.oss, lines.as_deref())?;
     if let Some(ls) = lines.as_mut() {
         resolve_operations(&st, company, &mut head, ls).await?;
+        crate::vat_operations::apply_regimes(&st, company, &mut head, ls).await?;
     }
     if (head.direction == "out" || head.document_type == "09") && head.number.is_empty() {
         head.number = next_out(&st, company, &head.document_type).await?;

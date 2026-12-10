@@ -33,7 +33,7 @@ const CP_NAME: &str = "Тест Фискален К";
 const PROD_CODE: &str = "TST-FISCAL";
 const BUY_NO: &str = "T-FISCAL-BUY";
 const SELL_NO: &str = "T-FISCAL-SELL";
-const MARK_NOS: &[&str] = &[BUY_NO, SELL_NO, "T-GA-BUY", "T-GA-SELL", "T-GB-BUY", "T-GB-SELL", "T-MAT-AUTO-BUY", "T-MAT-SELL-BUY", "T-MAT-SELL-OUT", "T-MARG-BUY", "T-MARG-SELL", "T-MARG-EXP-BUY", "T-MARG-EXP-SELL", "T-MARG-LOSS-BUY", "T-MARG-LOSS-SELL", "T-MARG-CN", "T-MARG-117", "T-MARG-117-P", "T-OSS-SELL", "T-OSS-CN", "T-OSS-AT", "T-VOP-SELL"];
+const MARK_NOS: &[&str] = &[BUY_NO, SELL_NO, "T-GA-BUY", "T-GA-SELL", "T-GB-BUY", "T-GB-SELL", "T-MAT-AUTO-BUY", "T-MAT-SELL-BUY", "T-MAT-SELL-OUT", "T-MARG-BUY", "T-MARG-SELL", "T-MARG-EXP-BUY", "T-MARG-EXP-SELL", "T-MARG-LOSS-BUY", "T-MARG-LOSS-SELL", "T-MARG-CN", "T-MARG-117", "T-MARG-117-P", "T-OSS-SELL", "T-OSS-CN", "T-OSS-AT", "T-VOP-SELL", "T-VOP-BUY", "T-VOP-VOD", "T-VOP-BAD", "T-VOP-MBUY", "T-VOP-MSELL", "T-VOP-OSS", "T-FX-SELL"];
 const MARK_CODES: &[&str] = &[PROD_CODE, "TST-GOODS-A", "TST-GOODS-B", "TST-MAT-AUTO", "TST-MAT-SELL"];
 
 /// `next_id` е MAX(id)+1 — паралелните тестове биха разменили id-тата.
@@ -191,6 +191,11 @@ async fn purge(st: &AppState) {
                 let entry_id = db::cell_i32(&entry);
                 let _ = invoice_read::wipe_journal(&st.db, entry_id).await;
             }
+            let lids = invoice_read::qry(&st.db, &format!("SELECT id FROM invoice_lines WHERE invoice_id = {id}")).await.unwrap_or_default();
+            for lr in &lids {
+                let _ = invoice_read::exe(&st.db, &format!("DELETE FROM invoice_line_vat_operation WHERE id = {}", db::cell_i32(lr))).await;
+            }
+            let _ = invoice_read::exe(&st.db, &format!("DELETE FROM invoice_vat_operation WHERE id = {id}")).await;
             let _ = invoice_read::wipe_invoice(&st.db, id).await;
             let _ = invoice_read::exe(&st.db, &format!("DELETE FROM invoice_oss WHERE id = {id}")).await;
             let _ = invoice_read::exe(
@@ -265,6 +270,7 @@ async fn purge(st: &AppState) {
         }
         let _ = invoice_read::exe(&st.db, &format!("DELETE FROM margin_protocols WHERE company_id = {company}")).await;
         let _ = invoice_read::exe(&st.db, &format!("DELETE FROM oss_returns WHERE company_id = {company}")).await;
+        let _ = invoice_read::exe(&st.db, &format!("DELETE FROM vat_operations WHERE company_id = {company} AND (name LIKE 'Тест%' OR name LIKE 'OSS DE%')")).await;
         let od = invoice_read::qry(&st.db, &format!("SELECT id, journal_entry_id FROM oss_declarations WHERE company_id = {company}")).await.unwrap_or_default();
         for r in &od {
             let eid = db::cell_i32_at(r, 1);
@@ -1497,6 +1503,7 @@ async fn oss_quarters_rates_and_fx() {
 async fn vat_operations_nomenclature() {
     let _lock = LOCK.lock().await;
     let Some(f) = fixture().await else { return };
+    let _ = invoice_read::exe(&f.st.db, &format!("DELETE FROM vat_operations WHERE company_id = {} AND (name LIKE 'Тест%' OR name LIKE 'OSS DE%')", f.company)).await;
     let Json(list) = crate::vat_operations::index(State(f.st.clone()), f.headers.clone()).await.expect("списък");
     let items = list["items"].as_array().unwrap();
     assert_eq!(items.len(), 34, "готови операции: {}", items.len());
@@ -1611,5 +1618,174 @@ async fn vat_operation_selection_in_invoice() {
     let _ = invoice_read::wipe_invoice(&f.st.db, id2).await;
     let _ = invoice_read::exe(&f.st.db, &format!("DELETE FROM invoice_vat_operation WHERE id = {id} OR id = {id2}")).await;
     let _ = ok;
+    purge(&f.st).await;
+}
+
+/// Операцията води контировката и колоните в дневника; идентификаторът се проверява.
+#[tokio::test]
+async fn vat_operation_drives_posting_and_register() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let Json(list) = crate::vat_operations::index(State(f.st.clone()), f.headers.clone()).await.expect("операции");
+    let items = list["items"].as_array().unwrap();
+    let partial = items.iter().find(|o| o["name"].as_str() == Some("Покупки 20% с частичен ДК")).expect("частичен ДК");
+    let vod = items.iter().find(|o| o["name"].as_str() == Some("ВОД")).expect("ВОД");
+    let pid = partial["id"].as_i64().unwrap();
+    let vid = vod["id"].as_i64().unwrap();
+    let buy = create_invoice(&f, "T-VOP-BUY", "in", "01", "1", "100.00", "100.00", "20.00", "120.00", "2031-09-05").await;
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_vat_operation SET operation_id = {pid} WHERE id = {buy}")).await.unwrap();
+    for l in invoice_read::lines_of(&f.st.db, buy).await.unwrap() {
+        invoice_read::exe(&f.st.db, &format!("DELETE FROM invoice_line_vat_operation WHERE id = {}", l.id)).await.unwrap();
+        invoice_read::exe(&f.st.db, &format!("INSERT INTO invoice_line_vat_operation (id, operation_id) VALUES ({}, {pid})", l.id)).await.unwrap();
+    }
+    invoice_post::post_one(&f.st, f.company, buy).await.expect("пост покупка");
+    let jl = journal_cents(&f, buy).await;
+    let vat_acc = partial["vat_account_id"].as_i64().unwrap();
+    let rows = invoice_read::qry(&f.st.db, &format!("SELECT number FROM accounts WHERE id = {vat_acc}")).await.unwrap();
+    let vat_num = db::cell_str(&rows[0], 0);
+    assert!(jl.iter().any(|(n, d, v)| n == &vat_num && d == "debit" && *v == 2000), "ДДС по сметката на операцията: {jl:?}");
+    let Json(reg) = crate::vat::registers(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat::PeriodQ { period: Some("2031-09".into()), kind: None })).await.expect("дневници");
+    let pr = reg["purchases"].as_array().unwrap().iter().find(|l| l["document_number"].as_str() == Some("T-VOP-BUY")).expect("ред покупки");
+    assert_eq!(pr["base_partial"].as_str(), Some("100.00"));
+    assert_eq!(pr["vat_partial"].as_str(), Some("20.00"));
+    // ВОД: продажба с код 4 и ставка 0
+    let sell = create_invoice(&f, "T-VOP-VOD", "out", "01", "1", "100.00", "100.00", "0.00", "100.00", "2031-09-10").await;
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_lines SET vat_rate = '0' WHERE invoice_id = {sell}")).await.unwrap();
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_vat_operation SET operation_id = {vid} WHERE id = {sell}")).await.unwrap();
+    for l in invoice_read::lines_of(&f.st.db, sell).await.unwrap() {
+        invoice_read::exe(&f.st.db, &format!("DELETE FROM invoice_line_vat_operation WHERE id = {}", l.id)).await.unwrap();
+        invoice_read::exe(&f.st.db, &format!("INSERT INTO invoice_line_vat_operation (id, operation_id) VALUES ({}, {vid})", l.id)).await.unwrap();
+    }
+    invoice_post::post_one(&f.st, f.company, sell).await.expect("пост ВОД");
+    let Json(reg2) = crate::vat::registers(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat::PeriodQ { period: Some("2031-09".into()), kind: None })).await.expect("дневници 2");
+    let sr = reg2["sales"].as_array().unwrap().iter().find(|l| l["document_number"].as_str() == Some("T-VOP-VOD")).expect("ред ВОД");
+    assert_eq!(sr["base_vod"].as_str(), Some("100.00"));
+    // невалиден идентификатор спира осчетоводяването
+    let bad = create_invoice(&f, "T-VOP-BAD", "out", "01", "1", "100.00", "100.00", "20.00", "120.00", "2031-09-12").await;
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoices SET document_type = '10' WHERE id = {bad}")).await.unwrap();
+    let op20 = items.iter().find(|o| o["name"].as_str() == Some("Продажби 20%")).expect("20%");
+    let o20 = op20["id"].as_i64().unwrap();
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_vat_operation SET operation_id = {o20} WHERE id = {bad}")).await.unwrap();
+    for l in invoice_read::lines_of(&f.st.db, bad).await.unwrap() {
+        invoice_read::exe(&f.st.db, &format!("DELETE FROM invoice_line_vat_operation WHERE id = {}", l.id)).await.unwrap();
+        invoice_read::exe(&f.st.db, &format!("INSERT INTO invoice_line_vat_operation (id, operation_id) VALUES ({}, {o20})", l.id)).await.unwrap();
+    }
+    let err = invoice_post::post_one(&f.st, f.company, bad).await.expect_err("невалиден идентификатор");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    for id in [buy, sell, bad] {
+        let _ = invoice_post::unpost_one(&f.st, f.company, id).await;
+    }
+    purge(&f.st).await;
+}
+
+/// Марж, OSS и протокол по чл.117 се разпознават от операциите.
+#[tokio::test]
+async fn vat_operation_special_regimes() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let original = oss_reset(&f).await;
+    let Json(list) = crate::vat_operations::index(State(f.st.clone()), f.headers.clone()).await.expect("операции");
+    let items = list["items"].as_array().unwrap();
+    let mbuy = items.iter().find(|o| o["name"].as_str() == Some("Покупка за марж - без данъчен документ")).expect("марж покупка");
+    let msell = items.iter().find(|o| o["name"].as_str() == Some("Продажба по режим на маржа")).expect("марж продажба");
+    let vop = items.iter().find(|o| o["name"].as_str() == Some("ВОП")).expect("ВОП");
+    // марж през операциите
+    let buy = create_invoice(&f, "T-VOP-MBUY", "in", "01", "1", "5800.00", "5800.00", "0.00", "5800.00", "2031-09-05").await;
+    let mid = mbuy["id"].as_i64().unwrap();
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_vat_operation SET operation_id = {mid} WHERE id = {buy}")).await.unwrap();
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_extra SET margin_kind = 'purchase_no_doc' WHERE id = {buy}")).await.unwrap();
+    invoice_post::post_one(&f.st, f.company, buy).await.expect("пост");
+    let sell = create_invoice(&f, "T-VOP-MSELL", "out", "01", "1", "8000.00", "8000.00", "0.00", "8000.00", "2031-09-20").await;
+    let msid = msell["id"].as_i64().unwrap();
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_vat_operation SET operation_id = {msid} WHERE id = {sell}")).await.unwrap();
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_extra SET margin_kind = 'sale' WHERE id = {sell}")).await.unwrap();
+    invoice_post::post_one(&f.st, f.company, sell).await.expect("пост");
+    let Json(pv) = crate::vat_margin::show(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat_margin::MonthQ { month: Some("2031-09".into()) })).await.expect("преглед");
+    assert!(pv["blocks"].as_array().unwrap().is_empty(), "{}", pv["blocks"]);
+    let Json(mc) = crate::vat_margin::create(State(f.st.clone()), f.headers.clone(), Json(json!({"month": "2031-09"}))).await.expect("протокол");
+    assert_eq!(mc["created"].as_array().unwrap().len(), 1);
+    let _ = crate::vat_margin::delete(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat_margin::MonthQ { month: Some("2031-09".into()) })).await;
+    // ВОП операцията иска протокол по чл.117
+    let vbuy = create_invoice(&f, "T-VOP-BUY", "in", "01", "1", "100.00", "100.00", "20.00", "120.00", "2031-10-05").await;
+    let vid = vop["id"].as_i64().unwrap();
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_vat_operation SET operation_id = {vid} WHERE id = {vbuy}")).await.unwrap();
+    for l in invoice_read::lines_of(&f.st.db, vbuy).await.unwrap() {
+        invoice_read::exe(&f.st.db, &format!("DELETE FROM invoice_line_vat_operation WHERE id = {}", l.id)).await.unwrap();
+        invoice_read::exe(&f.st.db, &format!("INSERT INTO invoice_line_vat_operation (id, operation_id) VALUES ({}, {vid})", l.id)).await.unwrap();
+    }
+    invoice_post::post_one(&f.st, f.company, vbuy).await.expect("пост ВОП");
+    let Json(pv2) = crate::vat_margin::show(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat_margin::MonthQ { month: Some("2031-10".into()) })).await.expect("преглед 2");
+    assert_eq!(pv2["unissued_117"].as_i64(), Some(1), "ВОП операцията иска протокол");
+    // OSS операция
+    oss_on(&f).await;
+    let Json(stt) = crate::oss::status(State(f.st.clone()), f.headers.clone()).await.expect("статус");
+    let a4534 = stt["account_id"].as_i64().unwrap() as i32;
+    let a411 = account_id(&f.st, f.company, "411").await;
+    let (oc, Json(oop)) = crate::vat_operations::create(State(f.st.clone()), f.headers.clone(), Json(json!({
+        "name": "OSS DE 19% станд. - стоки", "category": "customer", "vat_code": 7, "extra_code": 33, "rate": "19",
+        "counterpart_account_id": a411, "vat_account_id": a4534,
+        "oss_country": "DE", "oss_rate_kind": "standard", "oss_supply_kind": "goods",
+    }))).await.expect("OSS операция");
+    assert_eq!(oc, axum::http::StatusCode::CREATED);
+    let ossid = oop["id"].as_i64().unwrap();
+    let (sc, Json(osell)) = invoices::create(State(f.st.clone()), f.headers.clone(), Json(json!({
+        "direction": "out", "document_type": "01", "number": "T-VOP-OSS",
+        "issue_date": "2031-10-20", "due_date": "2031-10-20", "accounting_month": "2031-10",
+        "counterpart_id": f.counterpart, "vat_operation_id": ossid,
+        "lines": [{"product_id": f.product, "quantity": "1", "unit_price": "100.00", "vat_rate": "19", "net_amount": "100.00", "vat_amount": "19.00", "total_amount": "119.00"}],
+    }))).await.expect("OSS фактура");
+    assert_eq!(sc, axum::http::StatusCode::CREATED);
+    assert_eq!(osell["oss_country"].as_str(), Some("DE"), "OSS се разпознава от операцията");
+    let osid = osell["id"].as_i64().unwrap() as i32;
+    invoice_post::post_one(&f.st, f.company, osid).await.expect("пост OSS");
+    let jl = journal_cents(&f, osid).await;
+    assert!(jl.contains(&("4534".to_string(), "credit".to_string(), 1900)), "{jl:?}");
+    let _ = crate::vat_operations::remove(State(f.st.clone()), f.headers.clone(), axum::extract::Path(ossid as i32)).await;
+    for id in [buy, sell, vbuy, osid] {
+        let _ = invoice_post::unpost_one(&f.st, f.company, id).await;
+    }
+    oss_restore(&f, &original).await;
+    purge(&f.st).await;
+}
+
+/// Фактура в USD се контира в EUR по курса на ЕЦБ; оригиналът се пази в реда.
+#[tokio::test]
+async fn invoice_foreign_currency_posts_in_eur() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let (code, Json(inv)) = invoices::create(State(f.st.clone()), f.headers.clone(), Json(json!({
+        "direction": "out", "document_type": "01", "number": "T-FX-SELL",
+        "issue_date": "2031-09-15", "due_date": "2031-09-15", "accounting_month": "2031-09",
+        "counterpart_id": f.counterpart, "currency": "USD", "currency_rate": "1.08",
+        "lines": [{"product_id": f.product, "quantity": "1", "unit_price": "100.00", "vat_rate": "20", "net_amount": "100.00", "vat_amount": "20.00", "total_amount": "120.00"}],
+    }))).await.expect("USD фактура");
+    assert_eq!(code, axum::http::StatusCode::CREATED);
+    let id = inv["id"].as_i64().expect("id") as i32;
+    invoice_post::post_one(&f.st, f.company, id).await.expect("пост");
+    let rows = invoice_read::qry(&f.st.db, &format!("SELECT account_number, direction, amount, currency, fx_quantity, fx_rate FROM journal_lines WHERE entry_id = (SELECT journal_entry_id FROM invoice_extra WHERE id = {id}) ORDER BY id")).await.unwrap();
+    let got: Vec<(String, String, String)> = rows.iter().map(|r| (db::cell_str(r, 0), db::cell_str(r, 1), db::cell_str(r, 2))).collect();
+    assert_eq!(got, vec![
+        ("411".to_string(), "debit".to_string(), "111.11".to_string()),
+        ("702".to_string(), "credit".to_string(), "92.59".to_string()),
+        ("4532".to_string(), "credit".to_string(), "18.52".to_string()),
+    ], "контировка в EUR: {got:?}");
+    assert_eq!(db::cell_str(&rows[0], 3), "USD");
+    assert_eq!(db::cell_str(&rows[0], 4), "120.00");
+    assert_eq!(db::cell_str(&rows[0], 5), "0.925926");
+    let Json(reg) = crate::vat::registers(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat::PeriodQ { period: Some("2031-09".into()), kind: None })).await.expect("дневници");
+    let sr = reg["sales"].as_array().unwrap().iter().find(|l| l["document_number"].as_str() == Some("T-FX-SELL")).expect("ред");
+    assert_eq!(sr["base_20"].as_str(), Some("92.59"));
+    assert_eq!(sr["vat_20"].as_str(), Some("18.52"));
+    let (c2, Json(inv2)) = invoices::create(State(f.st.clone()), f.headers.clone(), Json(json!({
+        "direction": "out", "document_type": "01", "number": "T-FX-SELL",
+        "issue_date": "2031-09-16", "due_date": "2031-09-16", "accounting_month": "2031-09",
+        "counterpart_id": f.counterpart, "currency": "USD", "currency_rate": "0",
+        "lines": [{"product_id": f.product, "quantity": "1", "unit_price": "100.00", "vat_rate": "20", "net_amount": "100.00", "vat_amount": "20.00", "total_amount": "120.00"}],
+    }))).await.expect("втора фактура");
+    assert_eq!(c2, axum::http::StatusCode::CREATED);
+    let id2 = inv2["id"].as_i64().expect("id") as i32;
+    let err = invoice_post::post_one(&f.st, f.company, id2).await.expect_err("без курс");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    let _ = invoice_post::unpost_one(&f.st, f.company, id).await;
     purge(&f.st).await;
 }
