@@ -69,6 +69,9 @@ pub async fn update(
     let cur = load(&st, id, company).await?;
     let obj = form::object(&body)?;
     let fields = fields_of(obj, Some(&cur))?;
+    if fields.active == 0 && crate::mfg_cards::recipe_in_active_card(&st, company, id).await? {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "рецептата участва в активна месечна карта и не се деактивира"));
+    }
     let new_lines = if obj.contains_key("lines") {
         Some(lines_of(obj, true)?)
     } else {
@@ -168,6 +171,9 @@ pub async fn delete(
 ) -> Result<StatusCode, ApiError> {
     let company = company(&st, &headers).await?;
     let _ = load(&st, id, company).await?;
+    if crate::mfg_cards::recipe_in_active_card(&st, company, id).await? {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "рецептата участва в активна месечна карта и не се изтрива"));
+    }
     wipe(&st, id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

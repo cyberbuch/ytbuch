@@ -86,7 +86,7 @@ pub fn required_permission(method: &Method, path: &str) -> Access {
             Some("rules") => Access::Key("companies"),
             _ => Access::Key("stock"),
         },
-        Some("recipes") | Some("production-orders") => Access::Key("production"),
+        Some("recipes") | Some("production-orders") | Some("mfg-cards") | Some("mfg-overhead") | Some("mfg-monthly") => Access::Key("production"),
         Some("dividend-distributions") | Some("dividends") => Access::Key("dividends"),
         Some("reports") | Some("fs") => Access::Key("reports"),
         Some("audit-logs") => match s.get(2).copied() {

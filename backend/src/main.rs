@@ -44,6 +44,10 @@ mod invoices;
 mod journal_manual;
 mod lists;
 mod mfg;
+mod mfg_cards;
+mod mfg_files;
+mod mfg_monthly;
+mod mfg_print;
 mod mail;
 mod mat_issue;
 mod master;
@@ -471,6 +475,31 @@ async fn main() {
         )
         .route("/v1/production-orders/{id}/preview", get(mfg::preview))
         .route("/v1/production-orders/{id}/confirm", post(mfg::confirm))
+        .route("/v1/production-orders/{id}/copy", post(mfg::copy))
+        .route("/v1/production-orders/{id}/unpost", post(mfg::unpost))
+        .route("/v1/production-orders/{id}/print", get(mfg_print::print))
+        .route(
+            "/v1/production-orders/{id}/files",
+            get(mfg_files::list).post(mfg_files::upload.layer(axum::extract::DefaultBodyLimit::max(64 * 1024 * 1024))),
+        )
+        .route(
+            "/v1/production-orders/{id}/files/{fid}",
+            get(mfg_files::download).delete(mfg_files::delete),
+        )
+        .route("/v1/mfg-cards", get(mfg_cards::index).post(mfg_cards::create))
+        .route(
+            "/v1/mfg-cards/{id}",
+            get(mfg_cards::show).patch(mfg_cards::update).delete(mfg_cards::delete),
+        )
+        .route("/v1/mfg-overhead", get(mfg_cards::overhead_show).put(mfg_cards::overhead_put))
+        .route("/v1/mfg-monthly", get(mfg_monthly::index).post(mfg_monthly::draft))
+        .route(
+            "/v1/mfg-monthly/{id}",
+            get(mfg_monthly::show).patch(mfg_monthly::update).delete(mfg_monthly::delete),
+        )
+        .route("/v1/mfg-monthly/{id}/preview", get(mfg_monthly::preview))
+        .route("/v1/mfg-monthly/{id}/run", post(mfg_monthly::run))
+        .route("/v1/mfg-monthly/{id}/unpost", post(mfg_monthly::unpost))
         .route(
             "/v1/dividend-distributions",
             get(dividends::index).post(dividends::create),

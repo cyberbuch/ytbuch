@@ -12,10 +12,12 @@ import { RequireAuth } from "../../components/RequireAuth";
 import { IconButton } from "../../components/IconButton";
 import { Pagination } from "../../components/Pagination";
 import { ProductionOrderDetail, Order, Product } from "../../components/ProductionOrderDetail";
+import { MfgCardsTab } from "../../components/MfgCardsTab";
+import { MfgMonthlyTab } from "../../components/MfgMonthlyTab";
 
 const PAGE_SIZE = 50;
 
-type Tab = "recipes" | "orders";
+type Tab = "recipes" | "orders" | "cards" | "monthly";
 
 interface RecipeLine {
   product_id: number;
@@ -310,9 +312,9 @@ function ProductionInner() {
         <h1 className="page-title">{t("mfg.title")}</h1>
         {tab === "recipes" ? (
           <button className="btn btn-primary" onClick={() => void openRecipe()}>{t("mfg.new_recipe")}</button>
-        ) : (
+        ) : tab === "orders" ? (
           <button className="btn btn-primary" onClick={() => { setOform({ products: [{ recipe_id: recipes.find((r) => r.is_active !== 0)?.id ?? 0, quantity: "1" }], location_id: locations[0]?.id ?? 0, order_date: todayIso(), notes: "" }); setOrderModal(true); }}>{t("mfg.new_order")}</button>
-        )}
+        ) : null}
       </div>
       <p className="muted" style={{ margin: "0 0 12px" }}>{t("mfg.hint")}</p>
       <div className="tabs">
@@ -322,8 +324,15 @@ function ProductionInner() {
         <button type="button" className={`tab${tab === "recipes" ? " tab-active" : ""}`} onClick={() => setTab("recipes")}>
           {t("mfg.tab.recipes")}
         </button>
+        <button type="button" className={`tab${tab === "cards" ? " tab-active" : ""}`} onClick={() => setTab("cards")}>
+          {t("mfg.tab.cards")}
+        </button>
+        <button type="button" className={`tab${tab === "monthly" ? " tab-active" : ""}`} onClick={() => setTab("monthly")}>
+          {t("mfg.tab.monthly")}
+        </button>
       </div>
       {error && <div className="error-text">{error}</div>}
+      {(tab === "recipes" || tab === "orders") && (
       <div className="card" style={{ marginBottom: 12 }}>
         <input
           className="input"
@@ -332,6 +341,7 @@ function ProductionInner() {
           placeholder={t("common.search")}
         />
       </div>
+      )}
       {loading && <div className="muted">{t("common.loading")}</div>}
 
       {tab === "recipes" && !loading && (
@@ -435,6 +445,9 @@ function ProductionInner() {
           />
         </div>
       )}
+
+      {tab === "cards" && <MfgCardsTab />}
+      {tab === "monthly" && <MfgMonthlyTab />}
 
       {recipeModal && (
         <div className="modal-backdrop" onClick={() => setRecipeModal(false)}>

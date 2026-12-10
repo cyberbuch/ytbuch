@@ -223,6 +223,15 @@ CREATE TABLE IF NOT EXISTS mfg_monthly (
     journal_entry_id INTEGER,
     total_cost VARCHAR
 );
+CREATE TABLE IF NOT EXISTS production_files (
+    id INTEGER PRIMARY KEY,
+    order_id INTEGER,
+    name VARCHAR,
+    mime VARCHAR,
+    size INTEGER,
+    path VARCHAR,
+    created_at VARCHAR
+);
 CREATE TABLE IF NOT EXISTS dividend_distributions (
     id INTEGER PRIMARY KEY,
     company_id INTEGER,

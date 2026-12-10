@@ -644,6 +644,89 @@ fn entry_json(debit: &posting::Acct, credit: &posting::Acct, amount: i128) -> Va
     })
 }
 
+/// Копие на поръчка: същите продукти и количества с днешна дата, без корекции.
+pub async fn copy(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i32>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let company = company(&st, &headers).await?;
+    let cur = load(&st, id, company).await?;
+    let groups = groups_of(&st, id).await?;
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let products: Vec<Value> = groups
+        .iter()
+        .map(|g| json!({"recipe_id": g["recipe_id"], "quantity": g["quantity"]}))
+        .collect();
+    create(
+        State(st.clone()),
+        headers.clone(),
+        Json(json!({
+            "products": products,
+            "location_id": cur["location_id"],
+            "order_date": today,
+            "notes": cur["notes"],
+        })),
+    )
+    .await
+}
+
+/// Изтриване на документа на завършена поръчка: връща чернова и преизчислява.
+/// Само при отключен месец и без по-късно приключване или изписване на запаси.
+pub async fn unpost(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i32>,
+) -> Result<Json<Value>, ApiError> {
+    let sub = auth_sub(&st, &headers)?;
+    let company = company(&st, &headers).await?;
+    let cur = load(&st, id, company).await?;
+    if cur.get("status").and_then(|v| v.as_str()) != Some("completed") {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "поръчката не е завършена"));
+    }
+    let order_date = text(&cur, "order_date");
+    periods::assert_open(&st.db, company, &order_date).await?;
+    let first = format!("{}-01", &order_date[..7.min(order_date.len())]);
+    let blocked = invoice_read::qry(
+        &st.db,
+        &format!(
+            "SELECT id FROM journal_entries WHERE company_id = {company} AND document_type IN ('closing', 'stock_writeoff') AND entry_date >= {}",
+            lit(&first)
+        ),
+    )
+    .await?;
+    if !blocked.is_empty() {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "има приключени разходи или изписани запаси за този или по-късен месец"));
+    }
+    invoice_read::exe(
+        &st.db,
+        &format!("UPDATE production_orders SET status = 'draft', material_cost = '0.00', journal_entry_id = 0 WHERE id = {id}"),
+    )
+    .await?;
+    if let Err(e) = stock_replay::rebuild(&st.db, company, "9999-12-31").await {
+        let _ = invoice_read::exe(&st.db, &format!("UPDATE production_orders SET status = 'completed' WHERE id = {id}")).await;
+        return Err(e);
+    }
+    let after = load(&st, id, company).await?;
+    let number = text(&after, "number");
+    crate::audit::record(
+        &st.db,
+        company,
+        &sub,
+        "production_order",
+        id,
+        &number,
+        "unpost",
+        &format!("Изтрит документ на производство {number} — върната чернова"),
+        &text(&cur, "material_cost"),
+        "0.00",
+        Some(&cur),
+        Some(&after),
+    )
+    .await;
+    Ok(Json(load_with_audit(&st, id, company).await?))
+}
+
 pub async fn delete(
     State(st): State<AppState>,
     headers: HeaderMap,
@@ -785,6 +868,14 @@ async fn copy_lines(st: &AppState, order_id: i32, group_id: i32, company: i32, r
         .await?;
     }
     Ok(())
+}
+
+pub(crate) fn scale_pub(line_qty: &str, order_qty: &str, output_qty: &str, wastage: &str) -> String {
+    scale(line_qty, order_qty, output_qty, wastage)
+}
+
+pub(crate) async fn product_name_pub(st: &AppState, id: i32, company: i32) -> Result<String, ApiError> {
+    product_name(st, id, company).await
 }
 
 fn scale(line_qty: &str, order_qty: &str, output_qty: &str, wastage: &str) -> String {
