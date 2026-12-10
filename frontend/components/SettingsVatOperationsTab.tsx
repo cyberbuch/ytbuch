@@ -103,6 +103,10 @@ export function SettingsVatOperationsTab() {
   const [filter, setFilter] = useState("all");
   const [defaults, setDefaults] = useState<Record<string, number>>({});
   const [companyId, setCompanyId] = useState(0);
+  const [massOpen, setMassOpen] = useState(false);
+  const [massCp, setMassCp] = useState(0);
+  const [massVat, setMassVat] = useState(0);
+  const [massCategory, setMassCategory] = useState("all");
 
   const load = useCallback(async () => {
     setError("");
@@ -192,6 +196,7 @@ export function SettingsVatOperationsTab() {
       {error && <div className="error-text">{error}</div>}
       <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "10px 0" }}>
         <button type="button" className="btn btn-primary" onClick={() => { setForm(emptyOp()); setIsNew(true); }}>{t("settings.vat_op_new")}</button>
+        <button type="button" className="btn" onClick={() => setMassOpen(!massOpen)}>{t("settings.vat_op_mass")}</button>
         {(["all", "supplier", "customer"] as const).map((f) => (
           <button key={f} type="button" className={`btn btn-sm${filter === f ? " btn-primary" : ""}`} onClick={() => setFilter(f)}>
             {f === "all" ? t("common.all") : f === "supplier" ? t("settings.vat_op_supplier") : t("settings.vat_op_customer")}
@@ -237,6 +242,52 @@ export function SettingsVatOperationsTab() {
           </button>
         </div>
       </div>
+
+      {massOpen && (
+        <div className="card content" style={{ marginBottom: 12 }}>
+          <h4 className="section-title">{t("settings.vat_op_mass")}</h4>
+          <p className="muted" style={{ fontSize: 12 }}>{t("settings.vat_op_mass_hint")}</p>
+          <div className="form-grid">
+            <div className="field">
+              <label className="label">{t("settings.vat_op_category")}</label>
+              <select className="select" value={massCategory} onChange={(e) => setMassCategory(e.target.value)}>
+                <option value="all">{t("common.all")}</option>
+                <option value="supplier">{t("settings.vat_op_supplier")}</option>
+                <option value="customer">{t("settings.vat_op_customer")}</option>
+              </select>
+            </div>
+            <div className="field">
+              <label className="label">{t("settings.vat_op_cp_account")}</label>
+              <select className="select" value={massCp} onChange={(e) => setMassCp(Number(e.target.value))}>
+                <option value={0}>{t("settings.vat_op_keep")}</option>
+                {accounts.filter((a) => /^(401|411|40[3-9]|41[3-9])/.test(a.number)).map((a) => <option key={a.id} value={a.id}>{a.number} {a.name}</option>)}
+              </select>
+            </div>
+            <div className="field">
+              <label className="label">{t("settings.vat_op_vat_account")}</label>
+              <select className="select" value={massVat} onChange={(e) => setMassVat(Number(e.target.value))}>
+                <option value={0}>{t("settings.vat_op_keep")}</option>
+                {accounts.filter((a) => /^453/.test(a.number)).map((a) => <option key={a.id} value={a.id}>{a.number} {a.name}</option>)}
+              </select>
+            </div>
+          </div>
+          <div style={{ display: "flex", gap: 8, marginTop: 10 }}>
+            <button
+              type="button"
+              className="btn btn-primary"
+              disabled={busy || (massCp <= 0 && massVat <= 0)}
+              onClick={() => void act(() => api.post("/v1/vat-operations/mass-accounts", {
+                counterpart_account_id: massCp || undefined,
+                vat_account_id: massVat || undefined,
+                category: massCategory === "all" ? undefined : massCategory,
+              }))}
+            >
+              {t("settings.vat_op_mass_apply")}
+            </button>
+            <button type="button" className="btn" onClick={() => setMassOpen(false)}>{t("common.cancel")}</button>
+          </div>
+        </div>
+      )}
 
       <div className="table-wrap">
         <table className="table">

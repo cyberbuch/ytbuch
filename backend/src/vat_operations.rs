@@ -78,6 +78,25 @@ fn account_group_ok(number: &str, counterpart: bool) -> bool {
     }
 }
 
+async fn check_account_group(db: &Db, company: i32, id: i32, counterpart: bool) -> Result<(), ApiError> {
+    let number = invoice_read::qry(db, &format!("SELECT number FROM accounts WHERE id = {id} AND company_id = {company}"))
+        .await?
+        .first()
+        .map(|r| cell_str(r, 0))
+        .unwrap_or_default();
+    if id <= 0 || !account_group_ok(&number, counterpart) {
+        return Err(api_err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            if counterpart {
+                "сметката за контрагента е задължителна (401, 411 или подсметка от същата група)"
+            } else {
+                "ДДС сметката е задължителна при ненулева ставка (от група 453)"
+            },
+        ));
+    }
+    Ok(())
+}
+
 async fn check_accounts(db: &Db, company: i32, cp: i32, vat: i32, rate: &str) -> Result<(), ApiError> {
     let cpn = if cp > 0 {
         invoice_read::qry(db, &format!("SELECT number FROM accounts WHERE id = {cp} AND company_id = {company}"))
@@ -635,4 +654,75 @@ pub(crate) async fn apply_regimes(st: &AppState, company: i32, head: &mut crate:
         }
     }
     Ok(())
+}
+
+/// Операции, които използват сметката (за контрагента или за ДДС).
+pub(crate) async fn account_usage(db: &Db, company: i32, account_id: i32) -> Result<Vec<String>, ApiError> {
+    let rows = invoice_read::qry(
+        db,
+        &format!(
+            "SELECT name FROM vat_operations WHERE company_id = {company} AND (counterpart_account_id = {account_id} OR vat_account_id = {account_id}) ORDER BY id"
+        ),
+    )
+    .await?;
+    Ok(rows.iter().map(|r| cell_str(r, 0)).collect())
+}
+
+/// Масова редакция: сменят се само двете сметки (напр. при ново разделяне на 453).
+/// OSS операциите не позволяват смяна на ДДС сметката.
+pub async fn mass_accounts(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Result<Json<Value>, ApiError> {
+    let company = active_or_one(&st, &auth_sub(&st, &headers)?).await?;
+    let obj = form::object(&body)?;
+    let cp = form::i32_field(obj, "counterpart_account_id")?.unwrap_or(0);
+    let vat = form::i32_field(obj, "vat_account_id")?.unwrap_or(0);
+    if cp <= 0 && vat <= 0 {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "подайте поне една сметка за смяна"));
+    }
+    if cp > 0 {
+        check_account_group(&st.db, company, cp, true).await?;
+    }
+    if vat > 0 {
+        check_account_group(&st.db, company, vat, false).await?;
+    }
+    let category = text(obj, "category");
+    let ids: Vec<i32> = obj
+        .get("ids")
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_i64().map(|x| x as i32)).collect())
+        .unwrap_or_default();
+    let rows = invoice_read::qry(&st.db, &format!("{SEL} WHERE company_id = {company} ORDER BY id")).await?;
+    let mut targets = Vec::new();
+    for r in &rows {
+        let o = op_json(r);
+        let id = o["id"].as_i64().unwrap_or(0) as i32;
+        if !ids.is_empty() && !ids.contains(&id) {
+            continue;
+        }
+        if !category.is_empty() && o["category"].as_str() != Some(category.as_str()) {
+            continue;
+        }
+        if vat > 0 && o["oss"].as_bool().unwrap_or(false) {
+            return Err(api_err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("това е ДДС операция за OSS режим („{}“) - държавата, ставката, видът ставка и видът доставка ѝ не се променят; за друга комбинация създайте нова операция", o["name"].as_str().unwrap_or("")),
+            ));
+        }
+        targets.push(id);
+    }
+    if targets.is_empty() {
+        return Err(api_err(StatusCode::NOT_FOUND, "няма операции за масова редакция"));
+    }
+    let mut updated = 0;
+    for id in targets {
+        let mut sets = Vec::new();
+        if cp > 0 {
+            sets.push(format!("counterpart_account_id = {cp}"));
+        }
+        if vat > 0 {
+            sets.push(format!("vat_account_id = {vat}"));
+        }
+        invoice_read::exe(&st.db, &format!("UPDATE vat_operations SET {} WHERE id = {id} AND company_id = {company}", sets.join(", "))).await?;
+        updated += 1;
+    }
+    Ok(Json(json!({ "updated": updated })))
 }

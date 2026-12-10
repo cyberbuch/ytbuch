@@ -158,6 +158,15 @@ pub async fn account_update(
                 "analytic_type е none, counterpart или product",
             ));
         }
+        if v.trim() != a.analytic_type {
+            let used = crate::vat_operations::account_usage(&st.db, company, id).await?;
+            if !used.is_empty() {
+                return Err(api_err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("сметката се използва от ДДС операция „{}“ — аналитичността ѝ не се променя", used[0]),
+                ));
+            }
+        }
         a.analytic_type = v;
     }
     if let Some(v) = obj.get("is_currency").and_then(|v| v.as_bool()) {
@@ -190,6 +199,13 @@ pub async fn account_delete(
     let sub = auth_sub(&st, &headers)?;
     let company = active_or_one(&st, &sub).await?;
     let a = account_load(&st, id, company).await?;
+    let used = crate::vat_operations::account_usage(&st.db, company, id).await?;
+    if !used.is_empty() {
+        return Err(api_err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            format!("сметката се използва от ДДС операция „{}“ — изтриването е невъзможно", used[0]),
+        ));
+    }
     st.db
         .exec(&format!("DELETE FROM accounts WHERE id = {} AND company_id = {}", a.id, a.company_id))
         .await
