@@ -22,16 +22,18 @@ jobs:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/configure-pages@v5
+      - uses: actions/checkout@v7
+      - uses: actions/configure-pages@v6
+        with:
+          enablement: true
       # Само файловете на сайта — markdown документацията не се публикува.
       - name: Сглобяване на сайта
         run: |
           mkdir -p _site/assets
           cp docs/*.html docs/CNAME docs/favicon.ico docs/apple-touch-icon.png docs/robots.txt docs/sitemap.xml _site/
           cp -r docs/assets/. _site/assets/
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: _site
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
