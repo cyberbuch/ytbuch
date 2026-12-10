@@ -56,6 +56,7 @@ export interface Order {
   notes: string;
   material_cost: string;
   kind: string;
+  writeoff_account_id: number;
   products?: OrderGroup[];
   lines?: OrderLine[];
 }

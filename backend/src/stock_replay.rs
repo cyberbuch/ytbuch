@@ -79,6 +79,7 @@ pub(crate) struct ProdRow {
     pub(crate) output_id: i32,
     pub(crate) date: String,
     pub(crate) kind: String,
+    pub(crate) writeoff_account_id: i32,
 }
 
 pub(crate) struct UseRow {
@@ -100,7 +101,7 @@ enum Mv {
     In { product: i32, qty: i128, unit: i128, loc: i32, inv: i32, line: i32, date: String, doc: String },
     Out { product: i32, qty: i128, loc: i32, date: String, doc: String, reason: String, sale: bool, bucket: i32 },
     Move { product: i32, qty: i128, from: i32, to: i32, date: String, doc: String },
-    Make { product: i32, qty: i128, loc: i32, date: String, doc: String, order: i32, order_id: i32, kind: String },
+    Make { product: i32, qty: i128, loc: i32, date: String, doc: String, order: i32, order_id: i32, kind: String, writeoff_account_id: i32 },
 }
 
 struct Item {
@@ -152,12 +153,62 @@ pub(crate) async fn states_before_production(db: &Db, company: i32, date: &str, 
         it.rank < 3 || (it.rank <= 4 && it.seq < cutoff)
     });
     items.sort_by(|a, b| (&a.date, a.rank, a.seq).cmp(&(&b.date, b.rank, b.seq)));
-    let (_, _, _, states, _) = apply(&items, &products, &method);
+    let priority = location_priority(db, company).await?;
+    let (_, _, _, states, _) = apply(&items, &products, &method, &priority);
     Ok((states, method))
 }
 
 /// Наличност за изписване от обект: при WAC цялото количество на артикула,
 /// при FIFO/LIFO — само партидите в обекта (както ги вижда `issue`).
+/// Ред на складовете за производство от настройките на фирмата
+/// (settings.location_priority); празно = само обектът на поръчката.
+pub(crate) async fn location_priority(db: &Db, company: i32) -> Result<Vec<i32>, ApiError> {
+    let rows = invoice_read::qry(db, &format!("SELECT settings FROM companies WHERE id = {company}")).await?;
+    let raw = rows.first().map(|r| cell_str(r, 0)).unwrap_or_default();
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(Vec::new());
+    };
+    Ok(v.get("location_priority")
+        .and_then(|x| x.as_array())
+        .map(|a| a.iter().map(|x| x.as_i64().unwrap_or(0) as i32).filter(|x| *x > 0).collect())
+        .unwrap_or_default())
+}
+
+/// Изписване по приоритет: от първия склад до наличното, остатъкът в следващия.
+/// Наличността е физическа (партиди в обекта); цената е по метода на фирмата.
+pub(crate) fn issue_split(st: &mut State, q: i128, loc: i32, method: &str, priority: &[i32]) -> (i128, i128, Vec<(i32, i128)>) {
+    let mut locs: Vec<i32> = priority.to_vec();
+    if !locs.contains(&loc) {
+        locs.push(loc);
+    }
+    let mut remaining = q;
+    let mut cost = 0i128;
+    let mut miss = 0i128;
+    let mut sources = Vec::new();
+    for l in locs {
+        if remaining <= 0 {
+            break;
+        }
+        let avail: i128 = st.lots.iter().filter(|x| x.loc == l && x.rem > 0).map(|x| x.rem).sum();
+        let take = remaining.min(avail);
+        if take <= 0 {
+            continue;
+        }
+        let (c, m) = issue(st, take, l, method);
+        cost = dec::add(cost, c).unwrap_or(cost);
+        miss = dec::add(miss, m).unwrap_or(miss);
+        remaining -= take;
+        sources.push((l, take));
+    }
+    if remaining > 0 {
+        let (c, m) = issue(st, remaining, loc, method);
+        cost = dec::add(cost, c).unwrap_or(cost);
+        miss = dec::add(miss, m).unwrap_or(miss);
+        sources.push((loc, remaining - m));
+    }
+    (cost, miss, sources)
+}
+
 pub(crate) fn available_at(st: &State, loc: i32, method: &str) -> i128 {
     if method == "FIFO" || method == "LIFO" {
         st.lots.iter().filter(|l| l.loc == loc && l.rem > 0).map(|l| l.rem).sum()
@@ -180,7 +231,8 @@ async fn run(db: &Db, company: i32, until: &str, write: bool) -> Result<Out, Api
     load_opening(db, company, year, &fy, &products, &mut items).await?;
     items.retain(|it| it.date.as_str() >= fy.as_str() && it.date.as_str() <= horizon.as_str());
     items.sort_by(|a, b| (&a.date, a.rank, a.seq).cmp(&(&b.date, b.rank, b.seq)));
-    let (mut warnings, sales, flows, states, books) = apply(&items, &products, &method);
+    let priority = location_priority(db, company).await?;
+    let (mut warnings, sales, flows, states, books) = apply(&items, &products, &method, &priority);
     let balances = balances_of(&states, &products);
     if write {
         persist(db, &products, &states).await?;
@@ -215,7 +267,7 @@ pub(crate) fn fy_start(date: &str, start_month: i32) -> (i32, String) {
 /// Резултат на преиграването: предупреждения, продажби, потоци, наличности, книги.
 type Replay = (Vec<String>, Vec<SaleHit>, Vec<Flow>, HashMap<i32, State>, Books);
 
-fn apply(items: &[Item], products: &HashMap<i32, Meta>, method: &str) -> Replay {
+fn apply(items: &[Item], products: &HashMap<i32, Meta>, method: &str, priority: &[i32]) -> Replay {
     let mut warnings = Vec::new();
     let mut sales = Vec::new();
     let mut flows = Vec::new();
@@ -239,7 +291,12 @@ fn apply(items: &[Item], products: &HashMap<i32, Meta>, method: &str) -> Replay 
             }
             Mv::Out { product, qty, loc, date, doc, reason, sale, bucket } => {
                 let name = products.get(product).map(|m| m.name.clone()).unwrap_or_default();
-                let (cost, miss) = issue(states.entry(*product).or_default(), *qty, *loc, method);
+                let (cost, miss) = if reason == "production" && !priority.is_empty() {
+                    let (c, m, _src) = issue_split(states.entry(*product).or_default(), *qty, *loc, method, priority);
+                    (c, m)
+                } else {
+                    issue(states.entry(*product).or_default(), *qty, *loc, method)
+                };
                 if miss > 0 {
                     warnings.push(format!("{name}: липсват {}", dec::qty(miss)));
                 }
@@ -291,7 +348,7 @@ fn books_with(mut books: Books, items: &[Item]) -> Books {
     let mut seen_u = HashSet::new();
     for it in items {
         match &it.mv {
-            Mv::Make { order, order_id, product, date, doc, kind, .. } if seen_p.insert(*order) => {
+            Mv::Make { order, order_id, product, date, doc, kind, writeoff_account_id, .. } if seen_p.insert(*order) => {
                 books.prods.push(ProdRow {
                     id: *order,
                     order_id: *order_id,
@@ -299,6 +356,7 @@ fn books_with(mut books: Books, items: &[Item]) -> Books {
                     output_id: *product,
                     date: date.clone(),
                     kind: kind.clone(),
+                    writeoff_account_id: *writeoff_account_id,
                 });
             }
             Mv::Out { bucket, date, doc, reason, .. } if reason == "material" && seen_u.insert(*bucket) => {
@@ -655,7 +713,7 @@ async fn load_production(db: &Db, company: i32, products: &HashMap<i32, Meta>, i
     let orders = invoice_read::qry(
         db,
         &format!(
-            "SELECT id, number, output_product_id, quantity, location_id, order_date, kind FROM production_orders \
+            "SELECT id, number, output_product_id, quantity, location_id, order_date, kind, writeoff_account_id FROM production_orders \
              WHERE company_id = {company} AND status = 'completed' ORDER BY id"
         ),
     )
@@ -709,9 +767,9 @@ async fn load_production(db: &Db, company: i32, products: &HashMap<i32, Meta>, i
                     &date,
                     3,
                     base + 999,
-                    Mv::Make { product: output, qty: q, loc, date: date.clone(), doc: number.clone(), order: gid, order_id: id, kind: kind.clone() },
+                    Mv::Make { product: output, qty: q, loc, date: date.clone(), doc: number.clone(), order: gid, order_id: id, kind: kind.clone(), writeoff_account_id: cell_i32_at(r, 7) },
                 );
-                meta.push(ProdRow { id: gid, order_id: id, number: number.clone(), output_id: output, date: date.clone(), kind: kind.clone() });
+                meta.push(ProdRow { id: gid, order_id: id, number: number.clone(), output_id: output, date: date.clone(), kind: kind.clone(), writeoff_account_id: cell_i32_at(r, 7) });
             }
         }
     }

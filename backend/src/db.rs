@@ -435,6 +435,7 @@ pub async fn migrate(db: &Client) -> DbResult<()> {
     ensure_recipe_kind(db).await?;
     ensure_order_kind(db).await?;
     ensure_order_products(db).await?;
+    ensure_order_writeoff_account(db).await?;
     insert_missing(
         db,
         "schema_migrations",
@@ -790,6 +791,52 @@ async fn ensure_order_products(db: &Client) -> DbResult<()> {
                 lit(&cell_str(r, 8)),
                 cell_i32_at(r, 9),
                 cell_i32_at(r, 10),
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Octo няма ALTER: поръчките получават сметка за изписване на материалите
+/// (по избор; 0 = от материалното правило).
+async fn ensure_order_writeoff_account(db: &Client) -> DbResult<()> {
+    if query(db, "SELECT writeoff_account_id FROM production_orders WHERE id = 0").await.is_ok() {
+        return Ok(());
+    }
+    let rows = query(
+        db,
+        "SELECT id, company_id, number, recipe_id, output_product_id, quantity, location_id, order_date, status, notes, material_cost, journal_entry_id, kind \
+         FROM production_orders ORDER BY id",
+    )
+    .await?;
+    exec(db, "DROP TABLE IF EXISTS production_orders").await?;
+    exec(
+        db,
+        "CREATE TABLE production_orders (id INTEGER PRIMARY KEY, company_id INTEGER, number VARCHAR, recipe_id INTEGER, \
+         output_product_id INTEGER, quantity VARCHAR, location_id INTEGER, order_date VARCHAR, status VARCHAR, \
+         notes VARCHAR, material_cost VARCHAR, journal_entry_id INTEGER, kind VARCHAR, writeoff_account_id INTEGER)",
+    )
+    .await?;
+    for r in &rows {
+        exec(
+            db,
+            &format!(
+                "INSERT INTO production_orders (id, company_id, number, recipe_id, output_product_id, quantity, location_id, order_date, status, notes, material_cost, journal_entry_id, kind, writeoff_account_id) \
+                 VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, 0)",
+                cell_i32_at(r, 0),
+                cell_i32_at(r, 1),
+                lit(&cell_str(r, 2)),
+                cell_i32_at(r, 3),
+                cell_i32_at(r, 4),
+                lit(&cell_str(r, 5)),
+                cell_i32_at(r, 6),
+                lit(&cell_str(r, 7)),
+                lit(&cell_str(r, 8)),
+                lit(&cell_str(r, 9)),
+                lit(&cell_str(r, 10)),
+                cell_i32_at(r, 11),
+                lit(&cell_str(r, 12)),
             ),
         )
         .await?;

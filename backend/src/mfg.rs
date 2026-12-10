@@ -19,7 +19,7 @@ use crate::stock_replay;
 use crate::stock_rules;
 use crate::{api_err, AppState, ApiError};
 
-const SEL: &str = "SELECT id, number, recipe_id, output_product_id, quantity, location_id, order_date, status, notes, material_cost, journal_entry_id, company_id, kind FROM production_orders";
+const SEL: &str = "SELECT id, number, recipe_id, output_product_id, quantity, location_id, order_date, status, notes, material_cost, journal_entry_id, company_id, kind, writeoff_account_id FROM production_orders";
 
 pub async fn index(
     State(st): State<AppState>,
@@ -111,6 +111,10 @@ pub async fn create(
     }
     let location_id = form::i32_field(obj, "location_id")?.unwrap_or(0);
     form::ensure_ref(&st.db, "company_locations", location_id, company, "обектът").await?;
+    let writeoff_account_id = form::i32_field(obj, "writeoff_account_id")?.unwrap_or(0);
+    if writeoff_account_id > 0 {
+        form::ensure_ref(&st.db, "accounts", writeoff_account_id, company, "сметката за изписване").await?;
+    }
     let order_date = form::str_field(obj, "order_date")?.unwrap_or_default();
     let notes = form::str_field(obj, "notes")?.unwrap_or_default();
     let id = invoice_read::nid(&st.db, "production_orders").await?;
@@ -118,8 +122,8 @@ pub async fn create(
     invoice_read::exe(
         &st.db,
         &format!(
-            "INSERT INTO production_orders (id, company_id, number, recipe_id, output_product_id, quantity, location_id, order_date, status, notes, material_cost, journal_entry_id, kind) \
-             VALUES ({id}, {company}, {}, {}, {}, {}, {location_id}, {}, 'draft', {}, '0.00', 0, {})",
+            "INSERT INTO production_orders (id, company_id, number, recipe_id, output_product_id, quantity, location_id, order_date, status, notes, material_cost, journal_entry_id, kind, writeoff_account_id) \
+             VALUES ({id}, {company}, {}, {}, {}, {}, {location_id}, {}, 'draft', {}, '0.00', 0, {}, {writeoff_account_id})",
             lit(&number), prods_in[0].0, loaded[0].output_id, lit(&prods_in[0].1), lit(&order_date), lit(&notes), lit(&kind)
         ),
     )
@@ -217,10 +221,17 @@ pub async fn update(
     if let Some(n) = form::str_field(obj, "notes")? {
         notes = n;
     }
+    let mut writeoff_account_id = int_of(&cur, "writeoff_account_id");
+    if let Some(w) = form::i32_field(obj, "writeoff_account_id")? {
+        if w > 0 {
+            form::ensure_ref(&st.db, "accounts", w, company, "сметката за изписване").await?;
+        }
+        writeoff_account_id = w;
+    }
     invoice_read::exe(
         &st.db,
         &format!(
-            "UPDATE production_orders SET location_id = {location_id}, order_date = {}, notes = {} WHERE id = {id}",
+            "UPDATE production_orders SET location_id = {location_id}, order_date = {}, notes = {}, writeoff_account_id = {writeoff_account_id} WHERE id = {id}",
             lit(&order_date), lit(&notes)
         ),
     )
@@ -484,6 +495,7 @@ pub async fn preview(
     let output_qty = dec::or0(&text(&cur, "quantity"));
     let lines = cur.get("lines").and_then(|v| v.as_array()).cloned().unwrap_or_default();
     let (states, method) = stock_replay::states_before_production(&st.db, company, &order_date, id).await?;
+    let priority = stock_replay::location_priority(&st.db, company).await?;
     let rules = stock_rules::load(&st.db, company).await?;
     let groups = groups_of(&st, id).await?;
     let mut rows = Vec::new();
@@ -504,8 +516,17 @@ pub async fn preview(
         }
         let gid = line.get("order_product_id").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
         let mut stt = states.get(&pid).cloned().unwrap_or_default();
-        let available = stock_replay::available_at(&stt, location_id, &method);
-        let (cost, miss) = stock_replay::issue(&mut stt, need, location_id, &method);
+        let (cost, miss, sources) = if priority.is_empty() {
+            let (c, m) = stock_replay::issue(&mut stt, need, location_id, &method);
+            (c, m, vec![(location_id, need - m)])
+        } else {
+            stock_replay::issue_split(&mut stt, need, location_id, &method, &priority)
+        };
+        let available = if priority.is_empty() {
+            stock_replay::available_at(&states.get(&pid).cloned().unwrap_or_default(), location_id, &method)
+        } else {
+            sources.iter().map(|(_, q)| *q).sum::<i128>() + miss
+        };
         if miss > 0 {
             shortage = true;
         }
@@ -525,6 +546,7 @@ pub async fn preview(
             "missing": dec::qty(miss),
             "unit_cost": dec::text(unit, 6),
             "amount": dec::money(cost),
+            "sources": sources.iter().map(|(l, q)| json!({"location_id": l, "quantity": dec::qty(*q)})).collect::<Vec<_>>(),
         }));
     }
     let kind = text(&cur, "kind");
@@ -536,7 +558,7 @@ pub async fn preview(
         let costs = group_costs.iter().find(|(x, _)| *x == gid).map(|(_, c)| c.clone()).unwrap_or_default();
         let gtotal: i128 = costs.iter().map(|(_, c)| *c).sum();
         let gqty = dec::or0(&text(g, "quantity"));
-        let (e, n) = expected_entries(&st, company, &rules, &kind, g["product_id"].as_i64().unwrap_or(0) as i32, &costs, gtotal).await?;
+        let (e, n) = expected_entries(&st, company, &rules, &kind, g["product_id"].as_i64().unwrap_or(0) as i32, &costs, gtotal, int_of(&cur, "writeoff_account_id")).await?;
         entries.extend(e);
         if entries_note.is_empty() && !n.is_empty() {
             entries_note = n;
@@ -571,7 +593,7 @@ pub async fn preview(
 /// Дт разходна сметка / Кт материал, Дт 611 / Кт разходната сметка,
 /// Дт продукция / Кт 611 (само материалите); полуфабрикатът е директен
 /// 303→303. Комплектоване: само директни статии между складовете.
-async fn expected_entries(st: &AppState, company: i32, rules: &[stock_rules::Rule], kind: &str, output_id: i32, costs: &[(i32, i128)], total: i128) -> Result<(Vec<Value>, String), ApiError> {
+async fn expected_entries(st: &AppState, company: i32, rules: &[stock_rules::Rule], kind: &str, output_id: i32, costs: &[(i32, i128)], total: i128, writeoff_account_id: i32) -> Result<(Vec<Value>, String), ApiError> {
     let mut entries = Vec::new();
     if output_id <= 0 || total == 0 {
         return Ok((entries, String::new()));
@@ -610,7 +632,8 @@ async fn expected_entries(st: &AppState, company: i32, rules: &[stock_rules::Rul
             None
         };
         if let Some(mr) = expense {
-            let expense = posting::by_id(&st.db, company, mr.offset_account_id).await?;
+            let exp_id = if writeoff_account_id > 0 { writeoff_account_id } else { mr.offset_account_id };
+            let expense = posting::by_id(&st.db, company, exp_id).await?;
             let inv = posting::by_id(&st.db, company, mat.inventory).await?;
             entries.push(entry_json(&expense, &inv, *cost));
             mat_total = dec::add(mat_total, *cost).unwrap_or(mat_total);
@@ -795,13 +818,23 @@ pub async fn confirm(
     if order_date > today {
         return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "датата на производството не може да е бъдеща"));
     }
+    let start = company_start_month(&st.db, company).await?;
+    if order_date.len() >= 7 && &order_date[..7] < start.as_str() {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "датата е преди стартовия месец на фирмата"));
+    }
     stock_rules::check_production(&st.db, company, &text(&cur, "kind"), output_id, &lines).await?;
     let (states, method) = stock_replay::states_before_production(&st.db, company, &order_date, id).await?;
+    let priority = stock_replay::location_priority(&st.db, company).await?;
     for line in &lines {
         let pid = line.get("product_id").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
         let need = dec::or0(&text(line, "quantity"));
         let mut stt = states.get(&pid).cloned().unwrap_or_default();
-        let (_, miss) = stock_replay::issue(&mut stt, need, location_id, &method);
+        let (_, miss, _) = if priority.is_empty() {
+            let (c, m) = stock_replay::issue(&mut stt, need, location_id, &method);
+            (c, m, Vec::new())
+        } else {
+            stock_replay::issue_split(&mut stt, need, location_id, &method, &priority)
+        };
         if miss > 0 {
             return Err(api_err(
                 StatusCode::UNPROCESSABLE_ENTITY,
@@ -838,6 +871,14 @@ pub async fn confirm(
     )
     .await;
     Ok(Json(load_with_audit(&st, id, company).await?))
+}
+
+/// Стартовият месец на фирмата (месяцът на създаване) — производството
+/// не може да е с по-ранна дата.
+async fn company_start_month(db: &crate::db::Db, company: i32) -> Result<String, ApiError> {
+    let rows = invoice_read::qry(db, &format!("SELECT created_at FROM companies WHERE id = {company}")).await?;
+    let raw = rows.first().map(|r| cell_str(r, 0)).unwrap_or_default();
+    Ok(raw.get(..7).unwrap_or("0000-00").to_string())
 }
 
 async fn product_name(st: &AppState, id: i32, company: i32) -> Result<String, ApiError> {
@@ -928,6 +969,7 @@ async fn one(st: &AppState, row: &crate::db::Row, with_lines: bool) -> Result<Va
         "material_cost": cell_str(row, 9),
         "journal_entry_id": cell_i32_at(row, 10),
         "kind": cell_str(row, 12),
+        "writeoff_account_id": cell_i32_at(row, 13),
     });
     if with_lines {
         item["products"] = json!(groups_of(st, id).await?);

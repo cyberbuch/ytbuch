@@ -381,6 +381,7 @@ async fn main() {
         .route("/v1/accounting-periods/reopen", post(periods::reopen))
         .route("/v1/closing-operations/preview", get(closing::preview))
         .route("/v1/closing-operations/run", post(closing::run))
+        .route("/v1/closing-steps", get(closing::steps))
         .route(
             "/v1/opening-balances",
             get(opening::index).post(opening::create),
@@ -495,6 +496,7 @@ async fn main() {
         )
         .route("/v1/mfg-overhead", get(mfg_cards::overhead_show).put(mfg_cards::overhead_put))
         .route("/v1/mfg-monthly", get(mfg_monthly::index).post(mfg_monthly::draft))
+        .route("/v1/mfg-monthly/skip", post(mfg_monthly::skip))
         .route(
             "/v1/mfg-monthly/{id}",
             get(mfg_monthly::show).patch(mfg_monthly::update).delete(mfg_monthly::delete),

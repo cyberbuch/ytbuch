@@ -2,7 +2,8 @@
 
 import { FormEvent, useCallback, useEffect, useState } from "react";
 import { useI18n } from "./I18nProvider";
-import { ACTIVE_COMPANY_EVENT, api, fetchAll, ListResponse } from "../lib/api";
+import { ACTIVE_COMPANY_EVENT, api, fetchAll, getActiveCompany, ListResponse } from "../lib/api";
+import { fetchCompanyLocations, CompanyLocation } from "../lib/locations";
 
 interface Account {
   id: number;
@@ -35,16 +36,35 @@ export function SettingsStockTab() {
   const [clearing, setClearing] = useState(0);
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+  const [locations, setLocations] = useState<CompanyLocation[]>([]);
+  const [priority, setPriority] = useState<number[]>([]);
+  const [companyId, setCompanyId] = useState(0);
+  const [settingsRaw, setSettingsRaw] = useState<Record<string, unknown>>({});
 
   const load = useCallback(async () => {
     setError("");
     try {
-      const [acc, pack] = await Promise.all([
+      const [acc, pack, locs, comp] = await Promise.all([
         fetchAll<Account>("/v1/accounts"),
         api.get<ListResponse<Rule>>("/v1/stock/rules"),
+        fetchCompanyLocations(),
+        getActiveCompany(),
       ]);
       setAccounts(acc);
       setRules(pack.items ?? []);
+      setLocations(locs);
+      const cid = (comp as { id?: number }).id ?? 0;
+      setCompanyId(cid);
+      const raw = (comp as { settings?: string }).settings ?? "";
+      let parsed: Record<string, unknown> = {};
+      try {
+        parsed = raw ? JSON.parse(raw) : {};
+      } catch {
+        parsed = {};
+      }
+      setSettingsRaw(parsed);
+      const pr = Array.isArray(parsed.location_priority) ? (parsed.location_priority as number[]) : [];
+      setPriority(pr.filter((x) => locs.some((l) => l.id === x)));
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
@@ -148,6 +168,55 @@ export function SettingsStockTab() {
           </tbody>
         </table>
       )}
+      <div className="card content" style={{ marginTop: 18 }}>
+        <h3 className="section-title">{t("stock.priority_title")}</h3>
+        <p className="muted">{t("stock.priority_hint")}</p>
+        <table className="table">
+          <tbody>
+            {[...priority, ...locations.filter((l) => !priority.includes(l.id)).map((l) => l.id)].map((id, i, arr) => {
+              const loc = locations.find((l) => l.id === id);
+              if (!loc) return null;
+              return (
+                <tr key={id}>
+                  <td>{i + 1}. {loc.name}</td>
+                  <td>
+                    <div className="icon-actions">
+                      <button type="button" className="btn btn-sm" disabled={i === 0} onClick={() => {
+                        const next = arr.slice();
+                        [next[i - 1], next[i]] = [next[i], next[i - 1]];
+                        setPriority(next);
+                      }}>{t("stock.up")}</button>
+                      <button type="button" className="btn btn-sm" disabled={i === arr.length - 1} onClick={() => {
+                        const next = arr.slice();
+                        [next[i + 1], next[i]] = [next[i], next[i + 1]];
+                        setPriority(next);
+                      }}>{t("stock.down")}</button>
+                    </div>
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={saving || !companyId}
+          onClick={async () => {
+            setSaving(true);
+            setError("");
+            try {
+              await api.patch(`/v1/companies/${companyId}`, { settings: JSON.stringify({ ...settingsRaw, location_priority: priority }) });
+            } catch (e) {
+              setError(e instanceof Error ? e.message : String(e));
+            } finally {
+              setSaving(false);
+            }
+          }}
+        >
+          {t("stock.priority_save")}
+        </button>
+      </div>
     </div>
   );
 }

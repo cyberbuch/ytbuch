@@ -75,6 +75,12 @@ pub async fn run(db: &crate::db::Db, company: i32, month: Option<&str>, until: O
     let mut entries = Vec::new();
     let mut total = 0i128;
     for m in &months {
+        if !crate::mfg_monthly::month_done(db, company, m).await? {
+            return Err(api_err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("стъпка 6 (месечно производство) не е изпълнена за {m} — пуснете я или маркирайте „без производство“"),
+            ));
+        }
         let (id, sum) = one_month(db, company, m, &built.sales, &rules, &mut warnings).await?;
         total = dec::add(total, sum).unwrap_or(total);
         if id > 0 {

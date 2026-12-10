@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { api, ListResponse, ACTIVE_COMPANY_EVENT } from "../../lib/api";
 import { useI18n } from "../../components/I18nProvider";
 import { RequireAuth } from "../../components/RequireAuth";
+import { ClosingStepsPanel } from "../../components/ClosingStepsPanel";
 
 interface Period {
   id?: number;
@@ -230,6 +231,7 @@ function PeriodsInner() {
           })}
         </div>
       )}
+      <ClosingStepsPanel />
       {closingMsg && (
         <div className="flash-ok" style={{ marginTop: 16 }}>
           {closingMsg}

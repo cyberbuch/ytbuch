@@ -133,7 +133,8 @@ async fn rewrite_production(db: &Db, company: i32, products: &HashMap<i32, Meta>
                 total = dec::add(total, cost.cost).unwrap_or(total);
                 let inv = posting::by_id(db, company, mat.inventory).await?;
                 if let Some(mr) = expense {
-                    let expense = posting::by_id(db, company, mr.offset_account_id).await?;
+                    let exp_id = if order.writeoff_account_id > 0 { order.writeoff_account_id } else { mr.offset_account_id };
+                    let expense = posting::by_id(db, company, exp_id).await?;
                     sides.push(Side { account: expense.clone(), direction: "debit", amount: money(cost.cost) });
                     sides.push(Side { account: inv, direction: "credit", amount: money(cost.cost) });
                     mat_total = dec::add(mat_total, cost.cost).unwrap_or(mat_total);
@@ -166,7 +167,7 @@ async fn rewrite_production(db: &Db, company: i32, products: &HashMap<i32, Meta>
         if !ok {
             continue;
         }
-        let entry = write_fresh(db, company, "production", oid, &number, &date, &format!("Производство {number}"), &sides).await?;
+        let entry = write_chunked(db, company, "production", oid, &number, &date, &format!("Производство {number}"), &sides).await?;
         for (gid, costs) in &group_costs {
             let refs: Vec<&CostRow> = costs.iter().collect();
             store_prod_lines(db, *gid, &refs).await?;
@@ -262,6 +263,36 @@ async fn rewrite_material(db: &Db, company: i32, rules: &[Rule], books: &Books, 
         .await?;
     }
     Ok(())
+}
+
+/// Трие всички записи на документа (тип + id) — и при няколко документа.
+pub(crate) async fn wipe_doc(db: &Db, company: i32, doc_type: &str, doc_id: i32) -> Result<(), ApiError> {
+    let old = invoice_read::qry(
+        db,
+        &format!(
+            "SELECT id FROM journal_entries WHERE company_id = {company} AND document_type = {} AND document_id = {doc_id}",
+            lit(doc_type)
+        ),
+    )
+    .await?;
+    for row in &old {
+        invoice_read::wipe_journal(db, cell_i32_at(row, 0)).await?;
+    }
+    Ok(())
+}
+
+/// Над 200 реда статиите се разделят на няколко документа с /2, /3 …
+pub(crate) async fn write_chunked(db: &Db, company: i32, doc_type: &str, doc_id: i32, number: &str, date: &str, desc: &str, sides: &[Side]) -> Result<i32, ApiError> {
+    wipe_doc(db, company, doc_type, doc_id).await?;
+    let mut first = 0;
+    for (i, chunk) in sides.chunks(200).enumerate() {
+        let no = if i == 0 { number.to_string() } else { format!("{number}/{}", i + 1) };
+        let id = posting::write_entry(db, company, date, doc_type, doc_id, &no, desc, 0, "", &posting::month_of(date), chunk).await?;
+        if i == 0 {
+            first = id;
+        }
+    }
+    Ok(first)
 }
 
 async fn write_fresh(db: &Db, company: i32, doc_type: &str, doc_id: i32, number: &str, date: &str, desc: &str, sides: &[Side]) -> Result<i32, ApiError> {

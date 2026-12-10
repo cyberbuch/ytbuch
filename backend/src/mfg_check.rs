@@ -48,16 +48,17 @@ struct Fix {
 async fn test_date(st: &AppState, company: i32) -> (String, i32) {
     let rows = invoice_read::qry(
         &st.db,
-        &format!("SELECT fiscal_year_start_month FROM companies WHERE id = {company}"),
+        &format!("SELECT fiscal_year_start_month, created_at FROM companies WHERE id = {company}"),
     )
     .await
     .expect("фирма");
     let sm = db::cell_i32_at(rows.first().expect("фирмата"), 0);
+    let start = db::cell_str(rows.first().expect("фирмата"), 1).get(..7).unwrap_or("0000-00").to_string();
     let today = chrono::Local::now().format("%Y-%m-%d").to_string();
     let (ty, tfy) = crate::stock_replay::fy_start(&today, sm);
     for month in (1..=12).rev() {
         let date = format!("{ty}-{month:02}-15");
-        if date > today {
+        if date > today || &date[..7] < start.as_str() {
             continue;
         }
         let (y, fy) = crate::stock_replay::fy_start(&date, sm);
@@ -72,7 +73,19 @@ async fn test_date(st: &AppState, company: i32) -> (String, i32) {
         )
         .await
         .unwrap_or_default();
-        if closed.is_empty() {
+        if !closed.is_empty() {
+            continue;
+        }
+        let done = invoice_read::qry(
+            &st.db,
+            &format!(
+                "SELECT id FROM journal_entries WHERE company_id = {company} AND document_type IN ('closing', 'stock_writeoff') AND entry_date >= {}",
+                db::lit(&format!("{ty}-{month:02}-01"))
+            ),
+        )
+        .await
+        .unwrap_or_default();
+        if done.is_empty() {
             return (date, y);
         }
     }
@@ -293,6 +306,15 @@ async fn purge(st: &AppState, company: i32) {
         &format!("DELETE FROM company_locations WHERE company_id = {company} AND name = {}", db::lit(LOC_NAME)),
     )
     .await;
+    let marked = invoice_read::qry(
+        &st.db,
+        &format!("SELECT id FROM journal_entries WHERE company_id = {company} AND document_number LIKE 'T-MFG-%'"),
+    )
+    .await
+    .unwrap_or_default();
+    for r in &marked {
+        let _ = invoice_read::wipe_journal(&st.db, db::cell_i32(r)).await;
+    }
     for dtype in ["mfg_monthly", "mfg_test"] {
         let entries = invoice_read::qry(
             &st.db,
@@ -312,6 +334,24 @@ async fn purge(st: &AppState, company: i32) {
         let _ = invoice_read::exe(&st.db, &format!("DELETE FROM mfg_cards WHERE id = {cid}")).await;
     }
     let _ = invoice_read::exe(&st.db, &format!("DELETE FROM mfg_overhead WHERE company_id = {company}")).await;
+    let tr = invoice_read::qry(&st.db, &format!("SELECT id FROM internal_docs WHERE company_id = {company} AND number = 'T-MFG-TR'")).await.unwrap_or_default();
+    for r in &tr {
+        let did = db::cell_i32(r);
+        let _ = invoice_read::exe(&st.db, &format!("DELETE FROM internal_doc_lines WHERE doc_id = {did}")).await;
+        let _ = invoice_read::exe(&st.db, &format!("DELETE FROM internal_docs WHERE id = {did}")).await;
+    }
+    let _ = invoice_read::exe(&st.db, &format!("DELETE FROM company_locations WHERE company_id = {company} AND name = 'Тест Цех 2 М'")).await;
+    if let Ok(rows) = invoice_read::qry(&st.db, &format!("SELECT settings FROM companies WHERE id = {company}")).await {
+        if let Some(r) = rows.first() {
+            let raw = db::cell_str(r, 0);
+            if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) {
+                if v.get("location_priority").is_some() {
+                    v.as_object_mut().map(|o| o.remove("location_priority"));
+                    let _ = invoice_read::exe(&st.db, &format!("UPDATE companies SET settings = {} WHERE id = {company}", db::lit(&v.to_string()))).await;
+                }
+            }
+        }
+    }
 }
 
 async fn create_order(f: &Fix, qty: &str) -> Value {
@@ -968,6 +1008,12 @@ async fn mfg_monthly_cards_and_run() {
     crate::mfg_monthly::update(State(f.st.clone()), f.headers.clone(), Path(mid_m), Json(json!({"data": data})))
         .await
         .expect("количества");
+    // стъпка 7 чака стъпка 6
+    let err = crate::stock_writeoff::run(&f.st.db, f.company, Some(&month), None)
+        .await
+        .expect_err("изписването чака производството");
+    assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(err.1["detail"].as_str().unwrap_or("").contains("стъпка 6"));
     let Json(p) = crate::mfg_monthly::preview(State(f.st.clone()), f.headers.clone(), Path(mid_m))
         .await
         .expect("преглед");
@@ -1000,6 +1046,38 @@ async fn mfg_monthly_cards_and_run() {
         .to_string();
     let bal = crate::mfg_monthly::prefix_balance_pub(&f.st.db, f.company, "611", "0000-01-01", &last).await.expect("салдо");
     assert_eq!(dec::money(bal), "180.00");
+    // стъпките: 6 изпълнена; изписването вече минава; то спира unpost
+    let Json(st6) = crate::closing::steps(
+        State(f.st.clone()),
+        f.headers.clone(),
+        axum::extract::Query(crate::closing::MonthQ { year: Some(month[..4].to_string()), month: Some(month[5..7].to_string()) }),
+    )
+    .await
+    .expect("стъпки");
+    let s6 = st6["steps"].as_array().expect("стъпки").iter().find(|x| x["key"].as_str() == Some("production")).expect("6");
+    assert_eq!(s6["status"].as_str(), Some("done"));
+    crate::stock_writeoff::run(&f.st.db, f.company, Some(&month), None)
+        .await
+        .expect("изписване след производството");
+    // ръчен stock_writeoff документ спира unpost (няма продажби в месеца)
+    let a601 = account(&f.st, f.company, "60101").await;
+    let a304 = account(&f.st, f.company, "304").await;
+    let d = crate::posting::by_id(&f.st.db, f.company, a601).await.expect("сметка");
+    let c = crate::posting::by_id(&f.st.db, f.company, a304).await.expect("сметка");
+    let wo_id = crate::posting::write_entry(
+        &f.st.db, f.company, &mid, "stock_writeoff", 0, "T-MFG-WO", "тестово изписване", 0, "", &month,
+        &[
+            crate::posting::Side { account: d, direction: "debit", amount: "1.00".into() },
+            crate::posting::Side { account: c, direction: "credit", amount: "1.00".into() },
+        ],
+    )
+    .await
+    .expect("изписване");
+    let err = crate::mfg_monthly::unpost(State(f.st.clone()), f.headers.clone(), Path(mid_m))
+        .await
+        .expect_err("изписани запаси спират unpost");
+    assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
+    let _ = invoice_read::wipe_journal(&f.st.db, wo_id).await;
     // връщане на документа
     let Json(back) = crate::mfg_monthly::unpost(State(f.st.clone()), f.headers.clone(), Path(mid_m))
         .await
@@ -1007,6 +1085,23 @@ async fn mfg_monthly_cards_and_run() {
     assert_eq!(back["status"].as_str(), Some("draft"));
     let bal = crate::mfg_monthly::prefix_balance_pub(&f.st.db, f.company, "611", "0000-01-01", &last).await.expect("салдо");
     assert_eq!(dec::money(bal), "0.00");
+    // skip: при съществуващ запис е 409; след триене на черновата минава
+    let err = crate::mfg_monthly::skip(State(f.st.clone()), f.headers.clone(), Json(json!({"month": month})))
+        .await
+        .expect_err("вече има запис");
+    assert_eq!(err.0, StatusCode::CONFLICT);
+    let dst = crate::mfg_monthly::delete(State(f.st.clone()), f.headers.clone(), Path(mid_m))
+        .await
+        .expect("триене на чернова");
+    assert_eq!(dst, StatusCode::NO_CONTENT);
+    let (sst, Json(sk)) = crate::mfg_monthly::skip(State(f.st.clone()), f.headers.clone(), Json(json!({"month": month})))
+        .await
+        .expect("без производство");
+    assert_eq!(sst, StatusCode::CREATED);
+    assert_eq!(sk["status"].as_str(), Some("skipped"));
+    crate::stock_writeoff::run(&f.st.db, f.company, Some(&month), None)
+        .await
+        .expect("изписване при маркиран месец");
     // рецепта в активна карта не се деактивира
     let err = recipes::update(State(f.st.clone()), f.headers.clone(), Path(f.recipe), Json(json!({"is_active": 0})))
         .await
@@ -1119,5 +1214,137 @@ async fn mfg_copy_unpost_print_files() {
         .expect("триене");
     assert_eq!(delst, StatusCode::NO_CONTENT);
     let _ = cid;
+    purge(&f.st, f.company).await;
+}
+
+/// Сметка за изписване по избор на поръчката заменя тази от правилото.
+#[tokio::test]
+async fn mfg_writeoff_account_override() {
+    let _lock = crate::fiscal_check::LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let a60102 = account(&f.st, f.company, "60102").await;
+    let (status, Json(o)) = mfg::create(
+        State(f.st.clone()),
+        f.headers.clone(),
+        Json(json!({
+            "recipe_id": f.recipe,
+            "quantity": "1",
+            "location_id": f.loc,
+            "order_date": f.date,
+            "writeoff_account_id": a60102,
+        })),
+    )
+    .await
+    .expect("поръчка със сметка за изписване");
+    assert_eq!(status, StatusCode::CREATED);
+    let oid = o["id"].as_i64().expect("id") as i32;
+    assert_eq!(o["writeoff_account_id"].as_i64(), Some(a60102 as i64));
+    let p = preview(&f, oid).await;
+    assert_eq!(p["entries"][0]["debit_number"].as_str(), Some("60102"));
+    confirm(&f, oid).await.expect("производство");
+    let s = sides(&f.st, f.company, oid).await;
+    assert_eq!(s[0], ("60102".to_string(), "debit".to_string(), dec::or0("20.00")));
+    assert_eq!(s[1], ("302".to_string(), "credit".to_string(), dec::or0("20.00")));
+    assert_eq!(s[2], ("611".to_string(), "debit".to_string(), dec::or0("20.00")));
+    assert_eq!(s[3], ("60102".to_string(), "credit".to_string(), dec::or0("20.00")));
+    purge(&f.st, f.company).await;
+}
+
+/// Над 200 реда статиите се разделят на няколко документа с /2, /3 …
+#[tokio::test]
+async fn mfg_chunked_documents() {
+    let _lock = crate::fiscal_check::LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let a60101 = account(&f.st, f.company, "60101").await;
+    let acc = crate::posting::by_id(&f.st.db, f.company, a60101).await.expect("сметка");
+    let sides: Vec<crate::posting::Side> = (0..201)
+        .map(|i| crate::posting::Side { account: acc.clone(), direction: if i % 2 == 0 { "debit" } else { "credit" }, amount: "1.00".into() })
+        .collect();
+    let first = crate::stock_journal::write_chunked(&f.st.db, f.company, "mfg_test", 777, "T-CHUNK", &f.date, "тест разделяне", &sides)
+        .await
+        .expect("разделяне");
+    assert!(first > 0);
+    let entries = invoice_read::qry(
+        &f.st.db,
+        &format!("SELECT id, document_number FROM journal_entries WHERE company_id = {} AND document_type = 'mfg_test' AND document_id = 777 ORDER BY id", f.company),
+    )
+    .await
+    .expect("дневник");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(db::cell_str(&entries[0], 1), "T-CHUNK");
+    assert_eq!(db::cell_str(&entries[1], 1), "T-CHUNK/2");
+    crate::stock_journal::wipe_doc(&f.st.db, f.company, "mfg_test", 777).await.expect("триене");
+    let left = invoice_read::qry(
+        &f.st.db,
+        &format!("SELECT id FROM journal_entries WHERE company_id = {} AND document_type = 'mfg_test' AND document_id = 777", f.company),
+    )
+    .await
+    .expect("дневник");
+    assert!(left.is_empty());
+    purge(&f.st, f.company).await;
+}
+
+
+/// Приоритет на складовете: изписва от първия с наличност, остатъкът в следващия.
+#[tokio::test]
+async fn mfg_warehouse_priority() {
+    let _lock = crate::fiscal_check::LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let loc2 = invoice_read::nid(&f.st.db, "company_locations").await.expect("id");
+    invoice_read::exe(
+        &f.st.db,
+        &format!(
+            "INSERT INTO company_locations (id, company_id, name, location_type, is_main) VALUES ({loc2}, {}, 'Тест Цех 2 М', 'warehouse', 0)",
+            f.company
+        ),
+    )
+    .await
+    .expect("обект 2");
+    let did = invoice_read::nid(&f.st.db, "internal_docs").await.expect("id");
+    invoice_read::exe(
+        &f.st.db,
+        &format!(
+            "INSERT INTO internal_docs (id, company_id, number, doc_date, from_location_id, to_location_id, status, notes, handed_by, received_by) \
+             VALUES ({did}, {}, 'T-MFG-TR', {}, 0, {loc2}, 'confirmed', 'тест', '', '')",
+            f.company, db::lit(&f.date)
+        ),
+    )
+    .await
+    .expect("трансфер");
+    let lid = invoice_read::nid(&f.st.db, "internal_doc_lines").await.expect("id");
+    invoice_read::exe(
+        &f.st.db,
+        &format!(
+            "INSERT INTO internal_doc_lines (id, doc_id, line_kind, product_id, asset_id, quantity, unit_cost, amount, description) \
+             VALUES ({lid}, {did}, 'product', {}, 0, '10', '0', '0', 'тест')",
+            f.mat
+        ),
+    )
+    .await
+    .expect("ред трансфер");
+    invoice_read::exe(
+        &f.st.db,
+        &format!(
+            "UPDATE companies SET settings = '{{\"location_priority\":[{loc2},{}]}}' WHERE id = {}",
+            f.loc, f.company
+        ),
+    )
+    .await
+    .expect("приоритет");
+    let o = create_order(&f, "2").await;
+    let oid = o["id"].as_i64().expect("id") as i32;
+    let p = preview(&f, oid).await;
+    let src = p["lines"][0]["sources"].as_array().expect("източници");
+    assert_eq!(src[0]["location_id"].as_i64(), Some(loc2 as i64));
+    assert_eq!(num(&src[0], "quantity"), dec::or0("4"));
+    confirm(&f, oid).await.expect("производство");
+    let lots = invoice_read::qry(
+        &f.st.db,
+        &format!("SELECT quantity_remaining FROM inventory_lots WHERE product_id = {} AND location_id = {loc2}", f.mat),
+    )
+    .await
+    .expect("партиди");
+    let rem: i128 = lots.iter().map(|r| dec::or0(&db::cell_str(r, 0))).sum();
+    assert_eq!(rem, dec::or0("6"));
     purge(&f.st, f.company).await;
 }

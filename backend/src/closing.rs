@@ -30,8 +30,8 @@ pub const CLOSING_TYPE: &str = "closing";
 
 #[derive(Deserialize, Default)]
 pub struct MonthQ {
-    year: Option<String>,
-    month: Option<String>,
+    pub year: Option<String>,
+    pub month: Option<String>,
 }
 
 #[derive(Clone)]
@@ -389,6 +389,70 @@ pub async fn run(
     Ok(Json(out))
 }
 
+/// Първият документ от даден тип в месеца (id и номер), ако има.
+async fn journal_in(db: &Db, company: i32, dtype: &str, first: &str, last: &str) -> Result<Option<(i32, String)>, ApiError> {
+    let rows = invoice_read::qry(
+        db,
+        &format!(
+            "SELECT id, document_number FROM journal_entries WHERE company_id = {company} AND document_type = {} AND entry_date >= {} AND entry_date <= {} ORDER BY id",
+            lit(dtype), lit(first), lit(last)
+        ),
+    )
+    .await?;
+    Ok(rows.first().map(|r| (cell_i32_at(r, 0), cell_str(r, 1))))
+}
+
+/// Стъпките на месечното приключване: 3 амортизации, 4–5 бъдещи периоди,
+/// 6 месечно производство, 7 изписване на продадени запаси, 8 приключване
+/// на разходи. Стъпка 6 чака амортизациите, а 7 и 8 чакат производството.
+pub async fn steps(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<MonthQ>,
+) -> Result<Json<Value>, ApiError> {
+    let sub = auth_sub(&st, &headers)?;
+    let company = form::active_or_one(&st, &sub).await?;
+    let year = q.year.as_deref().unwrap_or("").trim().parse::<i32>().ok();
+    let month = q.month.as_deref().unwrap_or("").trim().parse::<i32>().ok();
+    let (year, month) = req_month(year, month)?;
+    let period = format!("{year}-{month:02}");
+    let (first, _, last) = month_bounds(year, month)?;
+    let dep = journal_in(&st.db, company, "depreciation", &first, &last).await?;
+    let writeoff = journal_in(&st.db, company, "stock_writeoff", &first, &last).await?;
+    let closing = journal_in(&st.db, company, CLOSING_TYPE, &first, &last).await?;
+    let mrows = invoice_read::qry(
+        &st.db,
+        &format!("SELECT id, status FROM mfg_monthly WHERE company_id = {company} AND month = {}", lit(&period)),
+    )
+    .await?;
+    let (mfg_id, mfg_status) = match mrows.first() {
+        Some(r) => (cell_i32_at(r, 0), cell_str(r, 1)),
+        None => (0, String::new()),
+    };
+    let step = |no: i32, key: &str, done: bool, id: i32, number: String, extra: &str| {
+        json!({
+            "no": no,
+            "key": key,
+            "status": if done { "done" } else { "pending" },
+            "ref_id": id,
+            "number": number,
+            "note": extra,
+        })
+    };
+    let mfg_done = mfg_status == "completed" || mfg_status == "skipped";
+    let (dep_id, dep_no) = dep.unwrap_or((0, String::new()));
+    let (wo_id, wo_no) = writeoff.unwrap_or((0, String::new()));
+    let (cl_id, cl_no) = closing.unwrap_or((0, String::new()));
+    let steps = json!([
+        step(3, "depreciation", dep_id > 0, dep_id, dep_no, ""),
+        step(4, "future", true, 0, String::new(), "няма операции за бъдещи периоди"),
+        step(6, "production", mfg_done, mfg_id, String::new(), if mfg_status == "skipped" { "без производство" } else { mfg_status.as_str() }),
+        step(7, "writeoff", wo_id > 0, wo_id, wo_no, ""),
+        step(8, "closing", cl_id > 0, cl_id, cl_no, ""),
+    ]);
+    Ok(Json(json!({ "year": year, "month": month, "period": period, "steps": steps })))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -507,6 +571,7 @@ mod tests {
 
     #[tokio::test]
     async fn closing_run_posts_balanced_entry_and_is_idempotent() {
+    let _lock = crate::fiscal_check::LOCK.lock().await;
         let _lock = DB_LOCK.lock().await;
         let Some(db) = test_db().await else { return };
         db.migrate().await.expect("migrate");

@@ -120,7 +120,9 @@ pub async fn print(
         }
     }
     blocks.push(Block::Line(format!("Съставил: {signer}")));
-    blocks.push(Block::Line(format!("Управител: {}", print_load::field(&firm, "manager_name"))));
+    let mol = print_load::field(&firm, "mol");
+    let manager = if mol.trim().is_empty() { print_load::field(&firm, "manager_name") } else { mol };
+    blocks.push(Block::Line(format!("Управител: {manager}")));
     let bytes = print_sheet::render(&blocks, format)?;
     let number = print_load::field(&order, "number");
     let filename = format!("protokol-{}.{}", print_sheet::safe_name(&number), format);

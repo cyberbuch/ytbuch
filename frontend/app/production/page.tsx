@@ -47,6 +47,12 @@ interface Rule {
   clearing_account_id: number;
 }
 
+interface Account {
+  id: number;
+  number: string;
+  name: string;
+}
+
 function money(raw: string | undefined): string {
   const n = Number(String(raw ?? "").replace(",", "."));
   if (!Number.isFinite(n)) return raw || "0";
@@ -65,6 +71,7 @@ function ProductionInner() {
   const [orders, setOrders] = useState<Order[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
   const [rules, setRules] = useState<Rule[]>([]);
+  const [accounts, setAccounts] = useState<Account[]>([]);
   const [locations, setLocations] = useState<CompanyLocation[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -91,24 +98,27 @@ function ProductionInner() {
     location_id: 0,
     order_date: todayIso(),
     notes: "",
+    writeoff_account_id: 0,
   });
 
   const load = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
-      const [r, o, p, loc, ru] = await Promise.all([
+      const [r, o, p, loc, ru, ac] = await Promise.all([
         fetchAll<Recipe>("/v1/recipes"),
         fetchAll<Order>("/v1/production-orders"),
         fetchAll<Product>("/v1/products"),
         fetchCompanyLocations(),
         fetchAll<Rule>("/v1/stock/rules"),
+        fetchAll<Account>("/v1/accounts"),
       ]);
       setRecipes(r);
       setOrders(o);
       setProducts(p);
       setLocations(loc);
       setRules(ru);
+      setAccounts(ac);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -233,6 +243,7 @@ function ProductionInner() {
         location_id: Number(oform.location_id),
         order_date: oform.order_date,
         notes: oform.notes,
+        writeoff_account_id: Number(oform.writeoff_account_id),
       });
       setOrderModal(false);
       await load();
@@ -313,7 +324,7 @@ function ProductionInner() {
         {tab === "recipes" ? (
           <button className="btn btn-primary" onClick={() => void openRecipe()}>{t("mfg.new_recipe")}</button>
         ) : tab === "orders" ? (
-          <button className="btn btn-primary" onClick={() => { setOform({ products: [{ recipe_id: recipes.find((r) => r.is_active !== 0)?.id ?? 0, quantity: "1" }], location_id: locations[0]?.id ?? 0, order_date: todayIso(), notes: "" }); setOrderModal(true); }}>{t("mfg.new_order")}</button>
+          <button className="btn btn-primary" onClick={() => { setOform({ products: [{ recipe_id: recipes.find((r) => r.is_active !== 0)?.id ?? 0, quantity: "1" }], location_id: locations[0]?.id ?? 0, order_date: todayIso(), notes: "", writeoff_account_id: orders[0]?.writeoff_account_id ?? 0 }); setOrderModal(true); }}>{t("mfg.new_order")}</button>
         ) : null}
       </div>
       <p className="muted" style={{ margin: "0 0 12px" }}>{t("mfg.hint")}</p>
@@ -606,6 +617,15 @@ function ProductionInner() {
               <div className="field">
                 <label className="label">{t("mfg.date")}</label>
                 <input className="input" type="date" value={oform.order_date} onChange={(e) => setOform({ ...oform, order_date: e.target.value })} />
+              </div>
+              <div className="field">
+                <label className="label">{t("mfg.writeoff_account")}</label>
+                <select className="input" value={oform.writeoff_account_id} onChange={(e) => setOform({ ...oform, writeoff_account_id: Number(e.target.value) })}>
+                  <option value={0}>{t("mfg.writeoff_default")}</option>
+                  {accounts.map((a) => (
+                    <option key={a.id} value={a.id}>{a.number} {a.name}</option>
+                  ))}
+                </select>
               </div>
               <div className="form-actions">
                 <button type="button" className="btn" onClick={() => setOrderModal(false)}>{t("common.cancel")}</button>

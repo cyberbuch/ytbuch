@@ -251,11 +251,51 @@ pub async fn update(State(st): State<AppState>, headers: HeaderMap, Path(id): Pa
 pub async fn delete(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<i32>) -> Result<StatusCode, ApiError> {
     let company = company(&st, &headers).await?;
     let cur = load(&st, id, company).await?;
-    if cur["status"].as_str() != Some("draft") {
+    if !matches!(cur["status"].as_str(), Some("draft") | Some("skipped")) {
         return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "произведен месец се връща чрез изтриване на документа"));
     }
     invoice_read::exe(&st.db, &format!("DELETE FROM mfg_monthly WHERE id = {id}")).await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// „Без производство за мм.гггг“ — стъпка 6 се отчита изпълнена без пускане.
+pub async fn skip(State(st): State<AppState>, headers: HeaderMap, Json(body): Json<Value>) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let company = company(&st, &headers).await?;
+    let obj = form::object(&body)?;
+    let month = form::required(form::str_field(obj, "month")?, "month")?;
+    month_bounds(&month)?;
+    let existing = invoice_read::qry(
+        &st.db,
+        &format!("SELECT id FROM mfg_monthly WHERE company_id = {company} AND month = {}", lit(&month)),
+    )
+    .await?;
+    if !existing.is_empty() {
+        return Err(api_err(StatusCode::CONFLICT, "вече има запис за този месец"));
+    }
+    let id = invoice_read::nid(&st.db, "mfg_monthly").await?;
+    invoice_read::exe(
+        &st.db,
+        &format!(
+            "INSERT INTO mfg_monthly (id, company_id, month, status, data, journal_entry_id, total_cost) \
+             VALUES ({id}, {company}, {}, 'skipped', '{{\"cards\":[]}}', 0, '0.00')",
+            lit(&month)
+        ),
+    )
+    .await?;
+    Ok((StatusCode::CREATED, Json(load(&st, id, company).await?)))
+}
+
+/// Дали стъпка 6 е изпълнена за месеца (произведен или маркиран без производство).
+pub(crate) async fn month_done(db: &Db, company: i32, month: &str) -> Result<bool, ApiError> {
+    let rows = invoice_read::qry(
+        db,
+        &format!(
+            "SELECT id FROM mfg_monthly WHERE company_id = {company} AND month = {} AND status IN ('completed', 'skipped')",
+            lit(month)
+        ),
+    )
+    .await?;
+    Ok(!rows.is_empty())
 }
 
 /// Изтриване на документа: разосчетоводява и връща черновата.
@@ -267,10 +307,21 @@ pub async fn unpost(State(st): State<AppState>, headers: HeaderMap, Path(id): Pa
     }
     let month = cur["month"].as_str().unwrap_or("");
     periods::assert_open(&st.db, company, month).await?;
-    let eid = cur["journal_entry_id"].as_i64().unwrap_or(0) as i32;
-    if eid > 0 {
-        invoice_read::wipe_journal(&st.db, eid).await?;
+    let (first, last) = month_bounds(month)?;
+    for dtype in ["stock_writeoff", "closing"] {
+        let done = invoice_read::qry(
+            &st.db,
+            &format!(
+                "SELECT id FROM journal_entries WHERE company_id = {company} AND document_type = {} AND entry_date >= {} AND entry_date <= {}",
+                lit(dtype), lit(&first), lit(&last)
+            ),
+        )
+        .await?;
+        if !done.is_empty() {
+            return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "за месеца вече има изписани запаси или приключени разходи — първо изтрийте документа им"));
+        }
     }
+    crate::stock_journal::wipe_doc(&st.db, company, TYPE, id).await?;
     invoice_read::exe(
         &st.db,
         &format!("UPDATE mfg_monthly SET status = 'draft', journal_entry_id = 0, total_cost = '0.00' WHERE id = {id}"),
@@ -640,13 +691,26 @@ pub async fn run(State(st): State<AppState>, headers: HeaderMap, Path(id): Path<
     }
     let month = cur["month"].as_str().unwrap_or("").to_string();
     periods::assert_open(&st.db, company, &month).await?;
-    let (_, last) = month_bounds(&month)?;
+    let (first, last) = month_bounds(&month)?;
+    for dtype in ["stock_writeoff", "closing"] {
+        let done = invoice_read::qry(
+            &st.db,
+            &format!(
+                "SELECT id FROM journal_entries WHERE company_id = {company} AND document_type = {} AND entry_date >= {} AND entry_date <= {}",
+                lit(dtype), lit(&first), lit(&last)
+            ),
+        )
+        .await?;
+        if !done.is_empty() {
+            return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "за месеца вече има изписани запаси или приключени разходи — производството е преди тях"));
+        }
+    }
     let (_, total, sides, _) = compute(&st, company, &month, &cur["data"]).await?;
     let number = format!("МЕСПР-{month}");
     let entry = if sides.is_empty() {
         0
     } else {
-        posting::write_entry(&st.db, company, &last, TYPE, id, &number, &format!("Месечно производство {month}"), 0, "", &month, &sides).await?
+        crate::stock_journal::write_chunked(&st.db, company, TYPE, id, &number, &last, &format!("Месечно производство {month}"), &sides).await?
     };
     invoice_read::exe(
         &st.db,

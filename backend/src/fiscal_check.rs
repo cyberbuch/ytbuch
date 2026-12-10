@@ -139,6 +139,12 @@ async fn account_id(st: &AppState, company: i32, number: &str) -> i32 {
     db::cell_i32(row)
 }
 
+/// Стъпка 6 без производство — изписването на запаси я изчаква.
+async fn skip_month(st: &AppState, month: &str) {
+    let headers = auth_headers(st).await;
+    let _ = crate::mfg_monthly::skip(State(st.clone()), headers, Json(json!({"month": month}))).await;
+}
+
 async fn ensure_goods(st: &AppState, company: i32, inventory: i32, offset: i32) -> Option<i32> {
     let rows = invoice_read::qry(
         &st.db,
@@ -234,6 +240,13 @@ async fn purge(st: &AppState) {
             let _ = invoice_read::wipe_journal(&st.db, db::cell_i32(&row)).await;
         }
         stock_replay::rebuild(&st.db, company, "9999-12-31").await.expect("преизчисление след теста");
+    }
+    if let Ok(company) = form::active_or_one(st, "superadmin").await {
+        let _ = invoice_read::exe(
+            &st.db,
+            &format!("DELETE FROM mfg_monthly WHERE company_id = {company} AND month IN ('2032-02', '2032-03')"),
+        )
+        .await;
     }
 }
 
@@ -492,6 +505,7 @@ async fn fiscal_writeoff_two_rules_out_of_order() {
     let _lock = LOCK.lock().await;
     let Some(f) = fixture().await else { return };
 
+    skip_month(&f.st, "2032-02").await;
     let empty = stock_writeoff::run(&f.st.db, 999999, Some("2032-02"), None)
         .await
         .expect_err("фирма без правила");
@@ -634,6 +648,7 @@ async fn fiscal_material_auto_writeoff_and_sale() {
     .await;
     assert_eq!(stock_pair(&fm, manual_id).await, (dec::or0("8"), dec::or0("40")));
 
+    skip_month(&f.st, "2032-03").await;
     let written = stock_writeoff::run(&f.st.db, f.company, Some("2032-03"), None)
         .await
         .expect("изписване на продадения материал");

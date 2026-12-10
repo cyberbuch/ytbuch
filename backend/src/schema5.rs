@@ -156,7 +156,8 @@ CREATE TABLE IF NOT EXISTS production_orders (
     notes VARCHAR,
     material_cost VARCHAR,
     journal_entry_id INTEGER,
-    kind VARCHAR
+    kind VARCHAR,
+    writeoff_account_id INTEGER
 );
 CREATE TABLE IF NOT EXISTS production_order_lines (
     id INTEGER PRIMARY KEY,

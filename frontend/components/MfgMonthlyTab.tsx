@@ -83,9 +83,9 @@ function currentMonth(): string {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
 
-export function MfgMonthlyTab() {
+export function MfgMonthlyTab({ fixedMonth }: { fixedMonth?: string }) {
   const { t } = useI18n();
-  const [month, setMonth] = useState(currentMonth());
+  const [month, setMonth] = useState(fixedMonth ?? currentMonth());
   const [records, setRecords] = useState<Monthly[]>([]);
   const [open, setOpen] = useState<Monthly | null>(null);
   const [data, setData] = useState<Data>({ cards: [] });
@@ -111,6 +111,13 @@ export function MfgMonthlyTab() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (!fixedMonth || open) return;
+    const rec = records.find((r) => r.month === fixedMonth);
+    if (rec) void openRec(rec.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [records, fixedMonth]);
 
   const preview = useCallback(async (id: number) => {
     try {
@@ -388,6 +395,16 @@ export function MfgMonthlyTab() {
             )}
           </div>
         )}
+      </div>
+    );
+  }
+
+  if (fixedMonth && !open) {
+    return (
+      <div className="card content">
+        <p className="muted">{t("mfg.monthly.none")}</p>
+        <button className="btn btn-primary" disabled={saving} onClick={() => void createDraft()}>{t("mfg.monthly.new")}</button>
+        {error && <div className="error-text" style={{ marginTop: 8 }}>{error}</div>}
       </div>
     );
   }
