@@ -40,6 +40,7 @@ pub struct Line {
     pub s_69: i64,
     pub s_ex: i64,
     pub s_tri: i64,
+    pub margin_excluded: bool,
 }
 
 impl Line {
@@ -57,6 +58,7 @@ impl Line {
             s_tb: 0, s_tv: 0, s_b20: 0, s_v20: 0, s_vopb: 0, s_82: 0,
             s_vopv: 0, s_pers: 0, s_b9: 0, s_v9: 0, s_ch3: 0, s_vod: 0,
             s_art: 0, s_svc: 0, s_69: 0, s_ex: 0, s_tri: 0,
+            margin_excluded: false,
         }
     }
 
@@ -204,6 +206,7 @@ fn zero_bucket(code: &str) -> &'static str {
         "VATEX-EU-IC" => "vod",
         "VATEX-EU-Z-173" => "art",
         "VATEX-EU-S-21" => "svc",
+        "MARGIN-146" => "ch3",
         _ => match vat_ex::category(code) {
             "K" => "vod",
             "G" | "Z" => "ch3",
@@ -250,7 +253,7 @@ impl Cells {
             return;
         }
         self.purch_n += 1;
-        if purch_excluded(&ln.doc_type) {
+        if purch_excluded(&ln.doc_type) || ln.margin_excluded {
             return;
         }
         self.p30 += ln.p_no + ln.p_vop;

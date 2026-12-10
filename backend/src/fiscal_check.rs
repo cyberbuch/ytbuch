@@ -33,7 +33,7 @@ const CP_NAME: &str = "Тест Фискален К";
 const PROD_CODE: &str = "TST-FISCAL";
 const BUY_NO: &str = "T-FISCAL-BUY";
 const SELL_NO: &str = "T-FISCAL-SELL";
-const MARK_NOS: &[&str] = &[BUY_NO, SELL_NO, "T-GA-BUY", "T-GA-SELL", "T-GB-BUY", "T-GB-SELL", "T-MAT-AUTO-BUY", "T-MAT-SELL-BUY", "T-MAT-SELL-OUT"];
+const MARK_NOS: &[&str] = &[BUY_NO, SELL_NO, "T-GA-BUY", "T-GA-SELL", "T-GB-BUY", "T-GB-SELL", "T-MAT-AUTO-BUY", "T-MAT-SELL-BUY", "T-MAT-SELL-OUT", "T-MARG-BUY", "T-MARG-SELL", "T-MARG-EXP-BUY", "T-MARG-EXP-SELL", "T-MARG-LOSS-BUY", "T-MARG-LOSS-SELL", "T-MARG-CN"];
 const MARK_CODES: &[&str] = &[PROD_CODE, "TST-GOODS-A", "TST-GOODS-B", "TST-MAT-AUTO", "TST-MAT-SELL"];
 
 /// `next_id` е MAX(id)+1 — паралелните тестове биха разменили id-тата.
@@ -247,6 +247,19 @@ async fn purge(st: &AppState) {
             &format!("DELETE FROM mfg_monthly WHERE company_id = {company} AND month IN ('2032-02', '2032-03')"),
         )
         .await;
+        let mp = invoice_read::qry(&st.db, &format!("SELECT journal_entry_id FROM margin_protocols WHERE company_id = {company}")).await.unwrap_or_default();
+        for r in &mp {
+            let eid = db::cell_i32_at(r, 0);
+            if eid > 0 {
+                let _ = invoice_read::wipe_journal(&st.db, eid).await;
+            }
+        }
+        let mj = invoice_read::qry(&st.db, &format!("SELECT id FROM journal_entries WHERE company_id = {company} AND document_type = 'margin_protocol'")).await.unwrap_or_default();
+        for r in &mj {
+            let _ = invoice_read::wipe_journal(&st.db, db::cell_i32(r)).await;
+        }
+        let _ = invoice_read::exe(&st.db, &format!("DELETE FROM margin_protocols WHERE company_id = {company}")).await;
+        let _ = invoice_read::exe(&st.db, &format!("DELETE FROM opening_balances WHERE company_id = {company} AND description = 'тест марж'")).await;
     }
 }
 
@@ -660,3 +673,151 @@ async fn fiscal_material_auto_writeoff_and_sale() {
     purge(&f.st).await;
 }
 
+
+/// Марж режим по примера от ръководството: 5800 → 8000 дава ДДС 366.67;
+/// износът е основа при 0%; загубата не намалява другите маржове;
+/// кредитното известие в следващия месец е корекция, не промяна на стария протокол.
+#[tokio::test]
+async fn margin_protocol_guide_example() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let a304 = account_id(&f.st, f.company, "304").await;
+    // покупка от физическо лице (без данъчен документ)
+    let buy = create_invoice(&f, "T-MARG-BUY", "in", "01", "1", "5800.00", "5800.00", "0.00", "5800.00", "2031-01-05").await;
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_extra SET margin_kind = 'purchase_no_doc' WHERE id = {buy}")).await.unwrap();
+    invoice_post::post_one(&f.st, f.company, buy).await.expect("пост покупка");
+    // продажба в България
+    let sell = create_invoice(&f, "T-MARG-SELL", "out", "01", "1", "8000.00", "8000.00", "0.00", "8000.00", "2031-01-20").await;
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_extra SET margin_kind = 'sale' WHERE id = {sell}")).await.unwrap();
+    invoice_post::post_one(&f.st, f.company, sell).await.expect("пост продажба");
+    // износ: втори продукт
+    let p2 = invoice_read::nid(&f.st.db, "products").await.unwrap();
+    invoice_read::exe(&f.st.db, &format!("INSERT INTO products (id, company_id, name, code, description, unit, price, cost_price, vat_rate, is_service, is_inventory, inventory_account_id, revenue_account_id, stock_quantity, stock_value, is_active) VALUES ({p2}, {}, 'Тест Марж Износ', 'T-MARG-EXP', '', 'C62', '0', '0', '20', 0, 1, {a304}, {}, '0', '0', 1)", f.company, account_id(&f.st, f.company, "702").await)).await.unwrap();
+    let obuy = create_invoice(&f, "T-MARG-EXP-BUY", "in", "01", "1", "15000.00", "15000.00", "0.00", "15000.00", "2031-01-06").await;
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_extra SET margin_kind = 'purchase_invoice' WHERE id = {obuy}")).await.unwrap();
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_line_extra SET product_id = {p2} WHERE id = (SELECT id FROM invoice_lines WHERE invoice_id = {obuy} LIMIT 1)")).await.unwrap();
+    invoice_post::post_one(&f.st, f.company, obuy).await.expect("пост износ покупка");
+    let osell = create_invoice(&f, "T-MARG-EXP-SELL", "out", "01", "1", "19000.00", "19000.00", "0.00", "19000.00", "2031-01-21").await;
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_extra SET margin_kind = 'sale_export' WHERE id = {osell}")).await.unwrap();
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_line_extra SET product_id = {p2} WHERE id = (SELECT id FROM invoice_lines WHERE invoice_id = {osell} LIMIT 1)")).await.unwrap();
+    invoice_post::post_one(&f.st, f.company, osell).await.expect("пост износ продажба");
+    // загуба: трети продукт от началните салда
+    let p3 = invoice_read::nid(&f.st.db, "products").await.unwrap();
+    invoice_read::exe(&f.st.db, &format!("INSERT INTO products (id, company_id, name, code, description, unit, price, cost_price, vat_rate, is_service, is_inventory, inventory_account_id, revenue_account_id, stock_quantity, stock_value, is_active) VALUES ({p3}, {}, 'Тест Марж Загуба', 'T-MARG-LOSS', '', 'C62', '0', '0', '20', 0, 1, {a304}, {}, '0', '0', 1)", f.company, account_id(&f.st, f.company, "702").await)).await.unwrap();
+    let oid = invoice_read::nid(&f.st.db, "opening_balances").await.unwrap();
+    invoice_read::exe(&f.st.db, &format!("INSERT INTO opening_balances (id, company_id, fiscal_year, account_id, debit, credit, counterpart_id, product_id, quantity, description, margin_price) VALUES ({oid}, {}, 2031, {a304}, '10000.00', '0', 0, {p3}, '1', 'тест марж', '10000.00')", f.company)).await.unwrap();
+    let lsell = create_invoice(&f, "T-MARG-LOSS-SELL", "out", "01", "1", "9500.00", "9500.00", "0.00", "9500.00", "2031-01-22").await;
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_extra SET margin_kind = 'sale' WHERE id = {lsell}")).await.unwrap();
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_line_extra SET product_id = {p3} WHERE id = (SELECT id FROM invoice_lines WHERE invoice_id = {lsell} LIMIT 1)")).await.unwrap();
+    invoice_post::post_one(&f.st, f.company, lsell).await.expect("пост загуба");
+
+    let Json(pv) = crate::vat_margin::show(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat_margin::MonthQ { month: Some("2031-01".into()) })).await.expect("преглед");
+    assert!(pv["blocks"].as_array().unwrap().is_empty(), "блокове: {}", pv["blocks"]);
+    let rows = pv["rows"].as_array().unwrap();
+    let bg = rows.iter().find(|r| r["name"].as_str() == Some("Тест Артикул")).expect("bg ред");
+    assert_eq!(bg["purchase_price"].as_str(), Some("5800.00"));
+    assert_eq!(bg["margin"].as_str(), Some("2200.00"));
+    assert_eq!(bg["base"].as_str(), Some("1833.33"));
+    assert_eq!(bg["vat"].as_str(), Some("366.67"));
+    let exp = rows.iter().find(|r| r["name"].as_str() == Some("Тест Марж Износ")).expect("износ ред");
+    assert_eq!(exp["base"].as_str(), Some("4000.00"));
+    assert_eq!(exp["vat"].as_str(), Some("0.00"));
+    let loss = rows.iter().find(|r| r["name"].as_str() == Some("Тест Марж Загуба")).expect("загуба ред");
+    assert_eq!(loss["margin"].as_str(), Some("-500.00"));
+    assert_eq!(loss["vat"].as_str(), Some("0.00"));
+    assert_eq!(loss["purchase_source"].as_str(), Some("начално салдо"));
+
+    let Json(created) = crate::vat_margin::create(State(f.st.clone()), f.headers.clone(), Json(json!({"month": "2031-01"}))).await.expect("протокол");
+    assert_eq!(created["created"].as_array().unwrap().len(), 1);
+    // контировка Дт 702 / Кт 4532 за 366.67
+    let entries = invoice_read::qry(&f.st.db, &format!("SELECT id FROM journal_entries WHERE company_id = {} AND document_type = 'margin_protocol'", f.company)).await.unwrap();
+    assert_eq!(entries.len(), 1);
+    let eid = db::cell_i32(&entries[0]);
+    let jl = invoice_read::qry(&f.st.db, &format!("SELECT account_number, direction, amount FROM journal_lines WHERE entry_id = {eid} ORDER BY id")).await.unwrap();
+    assert_eq!(jl.len(), 2);
+    assert_eq!(db::cell_str(&jl[0], 0), "702");
+    assert_eq!(db::cell_str(&jl[0], 1), "debit");
+    assert_eq!(db::cell_str(&jl[0], 2), "366.67");
+    assert_eq!(db::cell_str(&jl[1], 0), "4532");
+    assert_eq!(db::cell_str(&jl[1], 2), "366.67");
+    // дневник продажби: протоколът в 11/21 и износът в 14; фактурите без стойности
+    let Json(reg) = crate::vat::registers(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat::PeriodQ { period: Some("2031-01".into()), kind: None })).await.expect("дневници");
+    let cells = &reg["cells"];
+    assert_eq!(cells["01-11"].as_str(), Some("1833.33"));
+    assert_eq!(cells["01-21"].as_str(), Some("366.67"));
+    assert_eq!(cells["01-14"].as_str(), Some("4000.00"));
+    let sales = reg["sales"].as_array().unwrap();
+    let proto = sales.iter().find(|l| l["document_type"].as_str() == Some("09")).expect("протокол ред");
+    assert_eq!(proto["base_20"].as_str(), Some("1833.33"));
+    assert_eq!(proto["vat_20"].as_str(), Some("366.67"));
+    assert_eq!(proto["base_0"].as_str(), Some("4000.00"));
+    let sinv = sales.iter().find(|l| l["document_number"].as_str() == Some("T-MARG-SELL")).expect("продажба ред");
+    assert_eq!(sinv["total_base"].as_str(), Some("0.00"));
+    assert_eq!(sinv["total_vat"].as_str(), Some("0.00"));
+    // покупката без документ не влиза в дневника за покупки
+    let purch = reg["purchases"].as_array().unwrap();
+    assert!(purch.iter().all(|l| l["document_number"].as_str() != Some("T-MARG-BUY")));
+    assert!(purch.iter().any(|l| l["document_number"].as_str() == Some("T-MARG-EXP-BUY")));
+
+    // кредитно известие през февруари → корекция, старият протокол не се пипа
+    let (cc, Json(cv)) = invoices::create(
+        State(f.st.clone()),
+        f.headers.clone(),
+        Json(json!({
+            "direction": "out",
+            "document_type": "03",
+            "number": "T-MARG-CN",
+            "issue_date": "2031-02-10",
+            "due_date": "2031-02-10",
+            "accounting_month": "2031-02",
+            "counterpart_id": f.counterpart,
+            "original_invoice_id": sell,
+            "margin_kind": "sale",
+            "lines": [{
+                "product_id": f.product,
+                "quantity": "0",
+                "unit_price": "1000.00",
+                "vat_rate": "0",
+                "net_amount": "1000.00",
+                "vat_amount": "0.00",
+                "total_amount": "1000.00",
+            }],
+        })),
+    )
+    .await
+    .expect("известие");
+    assert_eq!(cc, axum::http::StatusCode::CREATED);
+    let cn = cv["id"].as_i64().expect("id") as i32;
+    invoice_post::post_one(&f.st, f.company, cn).await.expect("пост известие");
+    let Json(pv2) = crate::vat_margin::show(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat_margin::MonthQ { month: Some("2031-02".into()) })).await.expect("преглед 02");
+    let bg2 = pv2["rows"].as_array().unwrap().iter().find(|r| r["name"].as_str() == Some("Тест Артикул")).expect("ред 02");
+    assert_eq!(bg2["corrections_vat"].as_str(), Some("-166.67"));
+    assert_eq!(bg2["corrections_base"].as_str(), Some("-833.33"));
+    let Json(c2) = crate::vat_margin::create(State(f.st.clone()), f.headers.clone(), Json(json!({"month": "2031-02"}))).await.expect("корекции");
+    assert_eq!(c2["created"].as_array().unwrap().len(), 1);
+    let e2 = invoice_read::qry(&f.st.db, &format!("SELECT id FROM journal_entries WHERE company_id = {} AND document_type = 'margin_protocol' AND document_number = 'МПр-2031-02-К'", f.company)).await.unwrap();
+    assert_eq!(e2.len(), 1);
+    let jl2 = invoice_read::qry(&f.st.db, &format!("SELECT account_number, direction, amount FROM journal_lines WHERE entry_id = {} ORDER BY id", db::cell_i32(&e2[0]))).await.unwrap();
+    assert_eq!(db::cell_str(&jl2[0], 0), "4532");
+    assert_eq!(db::cell_str(&jl2[0], 1), "debit");
+    assert_eq!(db::cell_str(&jl2[0], 2), "166.67");
+    // старият протокол остава непроменен
+    let old = invoice_read::qry(&f.st.db, &format!("SELECT total_vat FROM margin_protocols WHERE company_id = {} AND month = '2031-01'", f.company)).await.unwrap();
+    assert_eq!(db::cell_str(&old[0], 0), "366.67");
+    purge(&f.st).await;
+}
+
+/// Липсваща покупна цена блокира протокола („всичко или нищо“).
+#[tokio::test]
+async fn margin_blocks_missing_purchase() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let sell = create_invoice(&f, "T-MARG-SELL", "out", "01", "1", "8000.00", "8000.00", "0.00", "8000.00", "2031-03-20").await;
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_extra SET margin_kind = 'sale' WHERE id = {sell}")).await.unwrap();
+    invoice_post::post_one(&f.st, f.company, sell).await.expect("пост");
+    let Json(pv) = crate::vat_margin::show(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat_margin::MonthQ { month: Some("2031-03".into()) })).await.expect("преглед");
+    assert!(!pv["blocks"].as_array().unwrap().is_empty());
+    let err = crate::vat_margin::create(State(f.st.clone()), f.headers.clone(), Json(json!({"month": "2031-03"}))).await.expect_err("блок");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    purge(&f.st).await;
+}

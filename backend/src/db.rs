@@ -421,6 +421,17 @@ pub async fn migrate(db: &Client) -> DbResult<()> {
             quantity VARCHAR,
             description VARCHAR
         );
+        CREATE TABLE IF NOT EXISTS margin_protocols (
+            id INTEGER PRIMARY KEY,
+            company_id INTEGER,
+            month VARCHAR,
+            kind VARCHAR,
+            status VARCHAR,
+            journal_entry_id INTEGER,
+            total_vat VARCHAR,
+            data VARCHAR,
+            created_at VARCHAR
+        );
         ",
     )
     .await?;
@@ -436,6 +447,8 @@ pub async fn migrate(db: &Client) -> DbResult<()> {
     ensure_order_kind(db).await?;
     ensure_order_products(db).await?;
     ensure_order_writeoff_account(db).await?;
+    ensure_invoice_margin(db).await?;
+    ensure_opening_margin_price(db).await?;
     insert_missing(
         db,
         "schema_migrations",
@@ -837,6 +850,89 @@ async fn ensure_order_writeoff_account(db: &Client) -> DbResult<()> {
                 lit(&cell_str(r, 10)),
                 cell_i32_at(r, 11),
                 lit(&cell_str(r, 12)),
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Octo няма ALTER: invoice_extra получава margin_kind (марж режим).
+async fn ensure_invoice_margin(db: &Client) -> DbResult<()> {
+    if query(db, "SELECT margin_kind FROM invoice_extra WHERE id = 0").await.is_ok() {
+        return Ok(());
+    }
+    let rows = query(
+        db,
+        "SELECT id, tax_event_date, accounting_month, currency_rate, discount_percent, discount_amount, vat_exemption_reason, original_invoice_id, location_id, journal_entry_id \
+         FROM invoice_extra ORDER BY id",
+    )
+    .await?;
+    exec(db, "DROP TABLE IF EXISTS invoice_extra").await?;
+    exec(
+        db,
+        "CREATE TABLE invoice_extra (id INTEGER PRIMARY KEY, tax_event_date VARCHAR, accounting_month VARCHAR, \
+         currency_rate VARCHAR, discount_percent VARCHAR, discount_amount VARCHAR, vat_exemption_reason VARCHAR, \
+         original_invoice_id INTEGER, location_id INTEGER, journal_entry_id INTEGER, margin_kind VARCHAR)",
+    )
+    .await?;
+    for r in &rows {
+        exec(
+            db,
+            &format!(
+                "INSERT INTO invoice_extra (id, tax_event_date, accounting_month, currency_rate, discount_percent, discount_amount, vat_exemption_reason, original_invoice_id, location_id, journal_entry_id, margin_kind) \
+                 VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, '')",
+                cell_i32_at(r, 0),
+                lit(&cell_str(r, 1)),
+                lit(&cell_str(r, 2)),
+                lit(&cell_str(r, 3)),
+                lit(&cell_str(r, 4)),
+                lit(&cell_str(r, 5)),
+                lit(&cell_str(r, 6)),
+                cell_i32_at(r, 7),
+                cell_i32_at(r, 8),
+                cell_i32_at(r, 9),
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Octo няма ALTER: opening_balances получава margin_price (покупна цена за марж).
+async fn ensure_opening_margin_price(db: &Client) -> DbResult<()> {
+    if query(db, "SELECT margin_price FROM opening_balances WHERE id = 0").await.is_ok() {
+        return Ok(());
+    }
+    let rows = query(
+        db,
+        "SELECT id, company_id, fiscal_year, account_id, debit, credit, counterpart_id, product_id, quantity, description \
+         FROM opening_balances ORDER BY id",
+    )
+    .await?;
+    exec(db, "DROP TABLE IF EXISTS opening_balances").await?;
+    exec(
+        db,
+        "CREATE TABLE opening_balances (id INTEGER PRIMARY KEY, company_id INTEGER, fiscal_year INTEGER, account_id INTEGER, \
+         debit VARCHAR, credit VARCHAR, counterpart_id INTEGER, product_id INTEGER, quantity VARCHAR, description VARCHAR, margin_price VARCHAR)",
+    )
+    .await?;
+    for r in &rows {
+        exec(
+            db,
+            &format!(
+                "INSERT INTO opening_balances (id, company_id, fiscal_year, account_id, debit, credit, counterpart_id, product_id, quantity, description, margin_price) \
+                 VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, '')",
+                cell_i32_at(r, 0),
+                cell_i32_at(r, 1),
+                cell_i32_at(r, 2),
+                cell_i32_at(r, 3),
+                lit(&cell_str(r, 4)),
+                lit(&cell_str(r, 5)),
+                cell_i32_at(r, 6),
+                cell_i32_at(r, 7),
+                lit(&cell_str(r, 8)),
+                lit(&cell_str(r, 9)),
             ),
         )
         .await?;

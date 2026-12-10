@@ -8,11 +8,12 @@ import { api, downloadFile } from "../../lib/api";
 import { formatBgDate } from "../../lib/dates";
 import { useI18n } from "../../components/I18nProvider";
 import { RequireAuth } from "../../components/RequireAuth";
+import { VatMarginTab } from "../../components/VatMarginTab";
 import { Pagination } from "../../components/Pagination";
 
 const PAGE_SIZE = 50;
 
-type Tab = "summary" | "purchases" | "sales" | "declaration" | "vies";
+type Tab = "summary" | "purchases" | "sales" | "declaration" | "vies" | "margin";
 
 interface VatRow {
   id: number;
@@ -269,7 +270,7 @@ function VatInner() {
       {data && (
         <>
           <div className="tabs tabs-wrap">
-            {(["summary", "purchases", "sales", "declaration", "vies"] as Tab[]).map((k) => (
+            {(["summary", "purchases", "sales", "declaration", "vies", "margin"] as Tab[]).map((k) => (
               <button
                 key={k}
                 type="button"
@@ -579,6 +580,7 @@ function VatInner() {
           )}
         </>
       )}
+      {tab === "margin" && <VatMarginTab />}
     </div>
   );
 }

@@ -105,6 +105,7 @@ mod vat_ex;
 mod vat_files;
 mod vat_fmt;
 mod vat_line;
+mod vat_margin;
 
 #[cfg(test)]
 mod fiscal_check;
@@ -382,6 +383,7 @@ async fn main() {
         .route("/v1/closing-operations/preview", get(closing::preview))
         .route("/v1/closing-operations/run", post(closing::run))
         .route("/v1/closing-steps", get(closing::steps))
+        .route("/v1/vat/margin", get(vat_margin::show).post(vat_margin::create).delete(vat_margin::delete))
         .route(
             "/v1/opening-balances",
             get(opening::index).post(opening::create),

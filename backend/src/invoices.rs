@@ -38,6 +38,7 @@ pub(crate) struct Head {
     pub(crate) customs_statistical: String,
     pub(crate) customs_duty: String,
     pub(crate) customs_vat: String,
+    pub(crate) margin_kind: String,
 }
 
 fn opt_str(obj: &Map<String, Value>, key: &str, default: &str) -> Result<String, ApiError> {
@@ -219,6 +220,7 @@ fn head_from_create(obj: &Map<String, Value>) -> Result<(Head, Vec<NewLine>), Ap
         location_id: form::i32_field(obj, "location_id")?.unwrap_or(0),
         exclude_vat: flag_int(obj, "exclude_vat")?.unwrap_or(0),
         vat_article: opt_str(obj, "vat_article", "")?,
+        margin_kind: opt_str(obj, "margin_kind", "")?,
         customs_statistical: opt_money(obj, "customs_statistical", "")?,
         customs_duty: opt_money(obj, "customs_duty", "")?,
         customs_vat: opt_money(obj, "customs_vat", "")?,
@@ -228,6 +230,7 @@ fn head_from_create(obj: &Map<String, Value>) -> Result<(Head, Vec<NewLine>), Ap
         Some(v) => parse_lines(v, &head.document_type)?,
         None => Vec::new(),
     };
+    check_margin(&head, Some(&lines))?;
     Ok((head, lines))
 }
 
@@ -253,6 +256,7 @@ fn overlay(head: &mut Head, obj: &Map<String, Value>) -> Result<Option<Vec<NewLi
     if let Some(v) = form::i32_field(obj, "location_id")? { head.location_id = v; }
     if let Some(v) = flag_int(obj, "exclude_vat")? { head.exclude_vat = v; }
     if let Some(v) = form::str_field(obj, "vat_article")? { head.vat_article = v; }
+    if let Some(v) = form::str_field(obj, "margin_kind")? { head.margin_kind = v; }
     if obj.contains_key("customs_statistical") {
         head.customs_statistical = opt_money(obj, "customs_statistical", "")?;
     }
@@ -267,10 +271,38 @@ fn overlay(head: &mut Head, obj: &Map<String, Value>) -> Result<Option<Vec<NewLi
     }
     head.accounting_month = month_of(&head.issue_date, &head.accounting_month);
     check_head(head)?;
-    match obj.get("lines") {
-        Some(v) => Ok(Some(parse_lines(v, &head.document_type)?)),
-        None => Ok(None),
+    let lines = match obj.get("lines") {
+        Some(v) => Some(parse_lines(v, &head.document_type)?),
+        None => None,
+    };
+    check_margin(head, lines.as_deref())?;
+    Ok(lines)
+}
+
+/// Марж режим: допустими видове и комбинации; продажната фактура е без ДДС.
+fn check_margin(head: &Head, lines: Option<&[NewLine]>) -> Result<(), ApiError> {
+    let k = head.margin_kind.trim();
+    if k.is_empty() {
+        return Ok(());
     }
+    let ok_kind = matches!(k, "purchase_no_doc" | "purchase_invoice" | "sale" | "sale_export");
+    if !ok_kind {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "margin_kind е purchase_no_doc, purchase_invoice, sale или sale_export"));
+    }
+    let want_dir = if k.starts_with("purchase") { "in" } else { "out" };
+    if head.direction != want_dir {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "марж покупките са във фактури покупка, продажбите — в продажба"));
+    }
+    if k.starts_with("sale") {
+        if let Some(ls) = lines {
+            for l in ls {
+                if crate::vat_fmt::rate_kind(&l.vat_rate) != "0" {
+                    return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "фактура по маржа се издава без начислен ДДС (ставка 0)"));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn head_of(inv: &Inv) -> Head {
@@ -297,6 +329,7 @@ fn head_of(inv: &Inv) -> Head {
         customs_statistical: inv.customs_statistical.clone(),
         customs_duty: inv.customs_duty.clone(),
         customs_vat: inv.customs_vat.clone(),
+        margin_kind: inv.margin_kind.clone(),
     }
 }
 
@@ -316,6 +349,7 @@ fn extra_of(head: &Head, journal_id: i32) -> Extra {
         customs_statistical: head.customs_statistical.clone(),
         customs_duty: head.customs_duty.clone(),
         customs_vat: head.customs_vat.clone(),
+        margin_kind: head.margin_kind.clone(),
     }
 }
 

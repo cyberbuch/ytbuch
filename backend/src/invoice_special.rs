@@ -165,6 +165,7 @@ pub async fn issue_protocol(
         customs_statistical: String::new(),
         customs_duty: String::new(),
         customs_vat: String::new(),
+        margin_kind: String::new(),
     };
     let name = invoice_lines::prepare(&st, company, &head, 0).await?;
     let new_id = invoices::insert_header(&st, company, &head, &name, &new_lines).await?;
@@ -299,6 +300,7 @@ pub async fn issue_customs(
         customs_statistical: invoice_money::money(stat_c),
         customs_duty: invoice_money::money(duty_c),
         customs_vat: vat_s,
+        margin_kind: String::new(),
     };
     let name = invoice_lines::prepare(&st, company, &head, 0).await?;
     let new_id = invoices::insert_header(&st, company, &head, &name, &[line]).await?;

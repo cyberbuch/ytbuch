@@ -109,7 +109,7 @@ async fn load_row(db: &crate::db::Db, id: i32, company: i32) -> Result<Row, ApiE
     let rows = invoice_read::qry(
         db,
         &format!(
-            "SELECT id, fiscal_year, account_id, debit, credit, counterpart_id, product_id, quantity, description FROM opening_balances WHERE id = {id} AND company_id = {company}"
+            "SELECT id, fiscal_year, account_id, debit, credit, counterpart_id, product_id, quantity, description, margin_price FROM opening_balances WHERE id = {id} AND company_id = {company}"
         ),
     )
     .await?;
@@ -132,6 +132,7 @@ fn row_json(row: &Row, acc: Option<&Acc>, cp_name: &str, pr_name: &str, pr_code:
         "product_id": product_id,
         "quantity": cell_str(row, 7),
         "description": cell_str(row, 8),
+        "margin_price": cell_str(row, 9),
     });
     if let Some(a) = acc {
         o["account_number"] = json!(a.number);
@@ -184,7 +185,7 @@ pub async fn index(
     let rows = invoice_read::qry(
         &st.db,
         &format!(
-            "SELECT id, fiscal_year, account_id, debit, credit, counterpart_id, product_id, quantity, description FROM opening_balances WHERE company_id = {company} AND fiscal_year = {year} ORDER BY id"
+            "SELECT id, fiscal_year, account_id, debit, credit, counterpart_id, product_id, quantity, description, margin_price FROM opening_balances WHERE company_id = {company} AND fiscal_year = {year} ORDER BY id"
         ),
     )
     .await?;
@@ -237,6 +238,7 @@ pub async fn create(
     let product_id = form::i32_field(obj, "product_id")?.unwrap_or(0);
     let quantity = opt_text(obj, "quantity", "0")?;
     let description = opt_text(obj, "description", "")?;
+    let margin_price = opt_text(obj, "margin_price", "")?;
     if is_zero(&debit) && is_zero(&credit) {
         return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "въведете дебит или кредит"));
     }
@@ -289,11 +291,12 @@ pub async fn create(
     invoice_read::exe(
         &st.db,
         &format!(
-            "INSERT INTO opening_balances (id, company_id, fiscal_year, account_id, debit, credit, counterpart_id, product_id, quantity, description) VALUES ({id}, {company}, {year}, {account_id}, {}, {}, {counterpart_id}, {product_id}, {}, {})",
+            "INSERT INTO opening_balances (id, company_id, fiscal_year, account_id, debit, credit, counterpart_id, product_id, quantity, description, margin_price) VALUES ({id}, {company}, {year}, {account_id}, {}, {}, {counterpart_id}, {product_id}, {}, {}, {})",
             lit(&debit),
             lit(&credit),
             lit(&quantity),
-            lit(&description)
+            lit(&description),
+            lit(&margin_price)
         ),
     )
     .await?;
@@ -331,6 +334,9 @@ pub async fn update(
     }
     if let Some(v) = form::str_field(obj, "quantity")? {
         sets.push(format!("quantity = {}", lit(&v)));
+    }
+    if let Some(v) = form::str_field(obj, "margin_price")? {
+        sets.push(format!("margin_price = {}", lit(&v)));
     }
     if let Some(v) = form::i32_field(obj, "counterpart_id")? {
         form::ensure_ref(&st.db, "counterparts", v, company, "контрагентът").await?;

@@ -20,9 +20,9 @@ use crate::{api_err, AppState, ApiError};
 
 #[derive(Deserialize, Default)]
 pub(crate) struct PeriodQ {
-    period: Option<String>,
+    pub period: Option<String>,
     #[serde(rename = "type")]
-    kind: Option<String>,
+    pub kind: Option<String>,
 }
 
 struct Co {
@@ -198,10 +198,21 @@ async fn overlay(st: &AppState, company: i32, ln: &mut Line, inv_id: i32) -> Res
     }
     let extra = invoice_read::qry(
         &st.db,
-        &format!("SELECT vat_exemption_reason FROM invoice_extra WHERE id = {inv_id}"),
+        &format!("SELECT vat_exemption_reason, margin_kind FROM invoice_extra WHERE id = {inv_id}"),
     )
     .await?;
     let ex = extra.first().map(|r| cell_str(r, 0)).unwrap_or_default();
+    let margin = extra.first().map(|r| cell_str(r, 1)).unwrap_or_default();
+    if margin == "sale" || margin == "sale_export" {
+        // фактурата по маржа влиза в дневника без основа и данък (чл.89 ППЗДДС)
+        ln.reset_amounts();
+        return Ok(());
+    }
+    if margin == "purchase_no_doc" {
+        ln.margin_excluded = true;
+        ln.reset_amounts();
+        return Ok(());
+    }
     let lines = invoice_read::qry(
         &st.db,
         &format!(
@@ -260,6 +271,26 @@ async fn one_line(st: &AppState, company: i32, row: &Row, kind: &str) -> Result<
     ln.doc_date = dd;
     ln.cp_name = cell_str(row, 9);
     ln.goods = cell_str(row, 6);
+    if cell_str(row, 3) == "margin_protocol" {
+        if let Some(m) = crate::vat_margin::register_line(&st.db, company, id).await? {
+            let mut ml = Line::empty("sales");
+            ml.doc_type = "09".into();
+            ml.doc_no = m["number"].as_str().unwrap_or("").to_string();
+            ml.doc_date = ln.doc_date.clone();
+            let co = invoice_read::qry(&st.db, &format!("SELECT name, vat_number FROM companies WHERE id = {company}")).await?;
+            if let Some(c) = co.first() {
+                ml.cp_name = cell_str(c, 0);
+                ml.cp_vat = vat_fmt::with_bg(&cell_str(c, 1));
+            }
+            ml.goods = "Протокол по чл.90 ППЗДДС (марж)".into();
+            let b20 = m["base20"].as_i64().unwrap_or(0);
+            let v20 = m["vat20"].as_i64().unwrap_or(0);
+            let b0 = m["base0"].as_i64().unwrap_or(0);
+            ml.add_sale(b20, v20, "20", "");
+            ml.add_sale(b0, 0, "0", "MARGIN-146");
+            return Ok(ml);
+        }
+    }
     let cp = cell_i32_at(row, 8);
     if cp > 0 {
         let cps = invoice_read::qry(
@@ -430,6 +461,9 @@ async fn collect(st: &AppState, company_id: i32, period: &vat_fmt::Period) -> Re
         }
         let ln = one_line(st, company_id, row, &vt).await?;
         let id = cell_i32_at(row, 0);
+        if ln.margin_excluded {
+            continue;
+        }
         if vt == "purchase" {
             let n = cells.purch_n + 1;
             cells.add(&ln);

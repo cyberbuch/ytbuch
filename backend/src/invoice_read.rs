@@ -16,8 +16,8 @@ i.due_date, i.counterpart_id, i.counterpart_name, i.currency, i.net_amount, i.va
 i.total_amount, i.status, i.payment_method, i.notes, e.tax_event_date, e.accounting_month, \
 e.currency_rate, e.discount_percent, e.discount_amount, e.vat_exemption_reason, \
 e.original_invoice_id, e.location_id, e.journal_entry_id, \
-f.exclude_vat, f.vat_article, f.customs_statistical, f.customs_duty, f.customs_vat \
-FROM invoices i LEFT JOIN invoice_extra e ON i.id = e.id LEFT JOIN invoice_flags f ON i.id = f.id";
+f.exclude_vat, f.vat_article, f.customs_statistical, f.customs_duty, f.customs_vat, \
+e.margin_kind FROM invoices i LEFT JOIN invoice_extra e ON i.id = e.id LEFT JOIN invoice_flags f ON i.id = f.id";
 
 pub(crate) struct Inv {
     pub id: i32,
@@ -50,6 +50,7 @@ pub(crate) struct Inv {
     pub customs_statistical: String,
     pub customs_duty: String,
     pub customs_vat: String,
+    pub margin_kind: String,
 }
 
 pub(crate) struct Line {
@@ -81,6 +82,7 @@ pub(crate) struct Extra {
     pub customs_statistical: String,
     pub customs_duty: String,
     pub customs_vat: String,
+    pub margin_kind: String,
 }
 
 pub(crate) async fn qry(db: &Db, sql: &str) -> Result<Vec<Row>, ApiError> {
@@ -150,6 +152,7 @@ fn from_row(r: &Row) -> Inv {
         customs_statistical: cell_str(r, 27),
         customs_duty: cell_str(r, 28),
         customs_vat: cell_str(r, 29),
+        margin_kind: cell_str(r, 30),
     }
 }
 
@@ -261,6 +264,7 @@ pub(crate) async fn invoice_value(db: &Db, mut inv: Inv, with_lines: bool) -> Re
         "discount_percent": inv.discount_percent,
         "discount_amount": inv.discount_amount,
         "vat_exemption_reason": inv.vat_exemption_reason,
+        "margin_kind": inv.margin_kind,
         "location_id": inv.location_id,
         "exclude_vat": inv.exclude_vat,
         "vat_article": inv.vat_article,
@@ -336,7 +340,7 @@ pub(crate) async fn save_extra(db: &Db, id: i32, e: &Extra) -> Result<(), ApiErr
             &format!(
                 "INSERT INTO invoice_extra (id, tax_event_date, accounting_month, currency_rate, \
                  discount_percent, discount_amount, vat_exemption_reason, original_invoice_id, \
-                 location_id, journal_entry_id) VALUES ({id}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
+                 location_id, journal_entry_id, margin_kind) VALUES ({id}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
                 lit(&e.tax_event_date),
                 lit(&e.accounting_month),
                 lit(&e.currency_rate),
@@ -345,7 +349,8 @@ pub(crate) async fn save_extra(db: &Db, id: i32, e: &Extra) -> Result<(), ApiErr
                 lit(&e.vat_exemption_reason),
                 e.original_invoice_id,
                 e.location_id,
-                e.journal_entry_id
+                e.journal_entry_id,
+                lit(&e.margin_kind)
             ),
         )
         .await?;
@@ -355,7 +360,7 @@ pub(crate) async fn save_extra(db: &Db, id: i32, e: &Extra) -> Result<(), ApiErr
             &format!(
                 "UPDATE invoice_extra SET tax_event_date = {}, accounting_month = {}, currency_rate = {}, \
                  discount_percent = {}, discount_amount = {}, vat_exemption_reason = {}, \
-                 original_invoice_id = {}, location_id = {}, journal_entry_id = {} WHERE id = {id}",
+                 original_invoice_id = {}, location_id = {}, journal_entry_id = {}, margin_kind = {} WHERE id = {id}",
                 lit(&e.tax_event_date),
                 lit(&e.accounting_month),
                 lit(&e.currency_rate),
@@ -364,7 +369,8 @@ pub(crate) async fn save_extra(db: &Db, id: i32, e: &Extra) -> Result<(), ApiErr
                 lit(&e.vat_exemption_reason),
                 e.original_invoice_id,
                 e.location_id,
-                e.journal_entry_id
+                e.journal_entry_id,
+                lit(&e.margin_kind)
             ),
         )
         .await?;
