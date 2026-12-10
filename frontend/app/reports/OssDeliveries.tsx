@@ -112,7 +112,7 @@ export function OssDeliveries({ from, to }: { from: string; to: string }) {
         <select className="select" style={{ maxWidth: 150 }} value={rateKind} onChange={(e) => setRateKind(e.target.value)}>
           <option value="">{t("oss.rate_kind")}</option>
           <option value="standard">{t("oss.standard")}</option>
-          <option value="reduced">{t("oss.reduced_amount")}</option>
+          <option value="reduced">{t("oss.reduced")}</option>
         </select>
         <select className="select" style={{ maxWidth: 190 }} value={source} onChange={(e) => setSource(e.target.value)}>
           <option value="all">{t("oss.source_all")}</option>
