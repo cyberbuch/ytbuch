@@ -1756,7 +1756,7 @@ async fn invoice_foreign_currency_posts_in_eur() {
     let (code, Json(inv)) = invoices::create(State(f.st.clone()), f.headers.clone(), Json(json!({
         "direction": "out", "document_type": "01", "number": "T-FX-SELL",
         "issue_date": "2031-09-15", "due_date": "2031-09-15", "accounting_month": "2031-09",
-        "counterpart_id": f.counterpart, "currency": "USD", "currency_rate": "1.08",
+        "counterpart_id": f.counterpart, "currency": "USD", "currency_rate": "1.0855",
         "lines": [{"product_id": f.product, "quantity": "1", "unit_price": "100.00", "vat_rate": "20", "net_amount": "100.00", "vat_amount": "20.00", "total_amount": "120.00"}],
     }))).await.expect("USD фактура");
     assert_eq!(code, axum::http::StatusCode::CREATED);
@@ -1765,17 +1765,18 @@ async fn invoice_foreign_currency_posts_in_eur() {
     let rows = invoice_read::qry(&f.st.db, &format!("SELECT account_number, direction, amount, currency, fx_quantity, fx_rate FROM journal_lines WHERE entry_id = (SELECT journal_entry_id FROM invoice_extra WHERE id = {id}) ORDER BY id")).await.unwrap();
     let got: Vec<(String, String, String)> = rows.iter().map(|r| (db::cell_str(r, 0), db::cell_str(r, 1), db::cell_str(r, 2))).collect();
     assert_eq!(got, vec![
-        ("411".to_string(), "debit".to_string(), "111.11".to_string()),
-        ("702".to_string(), "credit".to_string(), "92.59".to_string()),
-        ("4532".to_string(), "credit".to_string(), "18.52".to_string()),
-    ], "контировка в EUR: {got:?}");
+        ("411".to_string(), "debit".to_string(), "110.55".to_string()),
+        ("702".to_string(), "credit".to_string(), "92.12".to_string()),
+        ("4532".to_string(), "credit".to_string(), "18.42".to_string()),
+        ("724".to_string(), "credit".to_string(), "0.01".to_string()),
+    ], "контировка в EUR с курсова разлика: {got:?}");
     assert_eq!(db::cell_str(&rows[0], 3), "USD");
     assert_eq!(db::cell_str(&rows[0], 4), "120.00");
-    assert_eq!(db::cell_str(&rows[0], 5), "0.925926");
+    assert_eq!(db::cell_str(&rows[0], 5), "0.921234");
     let Json(reg) = crate::vat::registers(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat::PeriodQ { period: Some("2031-09".into()), kind: None })).await.expect("дневници");
     let sr = reg["sales"].as_array().unwrap().iter().find(|l| l["document_number"].as_str() == Some("T-FX-SELL")).expect("ред");
-    assert_eq!(sr["base_20"].as_str(), Some("92.59"));
-    assert_eq!(sr["vat_20"].as_str(), Some("18.52"));
+    assert_eq!(sr["base_20"].as_str(), Some("92.12"));
+    assert_eq!(sr["vat_20"].as_str(), Some("18.42"));
     let (c2, Json(inv2)) = invoices::create(State(f.st.clone()), f.headers.clone(), Json(json!({
         "direction": "out", "document_type": "01", "number": "T-FX-SELL",
         "issue_date": "2031-09-16", "due_date": "2031-09-16", "accounting_month": "2031-09",

@@ -470,7 +470,7 @@ async fn write_journal(st: &AppState, inv: &Inv, plan: &[Jl]) -> Result<Value, A
 /// Счетоводството се води в основната валута на фирмата. Фактура в друга валута
 /// се контира по курса ѝ (ЕЦБ: единици от валутата за 1 EUR), а оригиналът се
 /// пази в currency/fx_quantity/fx_rate на реда.
-async fn to_base_currency(st: &AppState, company: i32, inv: &Inv, plan: &mut [Jl]) -> Result<(), ApiError> {
+async fn to_base_currency(st: &AppState, company: i32, inv: &Inv, plan: &mut Vec<Jl>) -> Result<(), ApiError> {
     let rows = invoice_read::qry(&st.db, &format!("SELECT currency FROM companies WHERE id = {company}")).await?;
     let base = rows.first().map(|r| cell_str(r, 0)).unwrap_or_else(|| "EUR".into());
     let base = if base.trim().is_empty() { "EUR".to_string() } else { base.trim().to_ascii_uppercase() };
@@ -491,15 +491,29 @@ async fn to_base_currency(st: &AppState, company: i32, inv: &Inv, plan: &mut [Jl
         jl.amount = conv(&jl.amount);
         jl.vat_amount = conv(&jl.vat_amount);
     }
-    // закръглянето може да размести баланса — поправяме го в първия ред
+    // Разликата от закръгляне е курсова: 624 „Разходи от валутни операции“ /
+    // 724 „Приходи от валутни операции“. Така статиите се равняват, а приходът
+    // и ДДС остават точно превалутирани и съвпадат с дневника.
     let debit: i128 = plan.iter().filter(|j| j.direction == "debit").map(|j| crate::dec::or0(&j.amount)).sum();
     let credit: i128 = plan.iter().filter(|j| j.direction == "credit").map(|j| crate::dec::or0(&j.amount)).sum();
     let diff = debit - credit;
     if diff != 0 {
-        let want = if diff > 0 { "credit" } else { "debit" };
-        if let Some(jl) = plan.iter_mut().find(|j| j.direction == want) {
-            jl.amount = crate::dec::money(crate::dec::or0(&jl.amount) + diff);
-        }
+        let (number, name, direction) = if diff > 0 {
+            ("724", "Приходи от валутни операции", "credit")
+        } else {
+            ("624", "Разходи от валутни операции", "debit")
+        };
+        let acc = acct_or_create(st, company, number, name).await?;
+        let amount = crate::dec::money(crate::dec::abs(diff));
+        plan.push(Jl {
+            account: acc,
+            direction,
+            fx_quantity: amount.clone(),
+            amount,
+            vat_amount: "0".to_string(),
+            currency: String::new(),
+            fx_rate: "1".to_string(),
+        });
     }
     Ok(())
 }
