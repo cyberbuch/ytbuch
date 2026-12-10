@@ -1,0 +1,549 @@
+//! Интеграционни тестове на производството срещу жив Octo: преглед
+//! Нужно–Налично–Липсва, корекции на вложеното, недостиг и контировката
+//! 60101 → 611 → 303. Без Octo на YTBUCH_DATABASE_URL тестовете се прескачат.
+
+use std::sync::Arc;
+
+use axum::extract::{Path, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::Json;
+use serde_json::{json, Value};
+
+use crate::auth;
+use crate::db::{self, Db};
+use crate::dec;
+use crate::form;
+use crate::invoice_read;
+use crate::mfg;
+use crate::recipes;
+use crate::{ApiError, AppState};
+
+const MAT_CODE: &str = "TST-MFG-MAT";
+const MAT2_CODE: &str = "TST-MFG-MAT2";
+const OUT_CODE: &str = "TST-MFG-OUT";
+const LOC_NAME: &str = "Тест Цех М";
+const RECIPE_NAME: &str = "Тест Рецепта М";
+
+struct Fix {
+    st: AppState,
+    headers: HeaderMap,
+    company: i32,
+    mat: i32,
+    mat2: i32,
+    out: i32,
+    loc: i32,
+    recipe: i32,
+    date: String,
+    fy: i32,
+}
+
+/// Дата в текущата финансова година (началните салдо да се виждат и при
+/// пълното преизчисление), не бъдеща и в отворен месец — от декември назад.
+async fn test_date(st: &AppState, company: i32) -> (String, i32) {
+    let rows = invoice_read::qry(
+        &st.db,
+        &format!("SELECT fiscal_year_start_month FROM companies WHERE id = {company}"),
+    )
+    .await
+    .expect("фирма");
+    let sm = db::cell_i32_at(rows.first().expect("фирмата"), 0);
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let (ty, tfy) = crate::stock_replay::fy_start(&today, sm);
+    for month in (1..=12).rev() {
+        let date = format!("{ty}-{month:02}-15");
+        if date > today {
+            continue;
+        }
+        let (y, fy) = crate::stock_replay::fy_start(&date, sm);
+        if fy != tfy {
+            continue;
+        }
+        let closed = invoice_read::qry(
+            &st.db,
+            &format!(
+                "SELECT id FROM accounting_periods WHERE company_id = {company} AND year = {y} AND month = {month} AND status = 'closed'"
+            ),
+        )
+        .await
+        .unwrap_or_default();
+        if closed.is_empty() {
+            return (date, y);
+        }
+    }
+    panic!("няма отворен месец в текущата финансова година за теста");
+}
+
+async fn octo() -> Option<Db> {
+    let url = std::env::var("YTBUCH_DATABASE_URL").unwrap_or_else(|_| {
+        "host=127.0.0.1 port=1337 user=ydb password=ydbrocks dbname=ydb sslmode=disable".into()
+    });
+    match tokio::time::timeout(std::time::Duration::from_secs(5), Db::connect(&url, 2)).await {
+        Ok(Ok(db)) => Some(db),
+        _ => {
+            eprintln!("SKIP: няма Octo на YTBUCH_DATABASE_URL");
+            None
+        }
+    }
+}
+
+async fn auth_headers(st: &AppState) -> HeaderMap {
+    let ver = crate::identity::by_login(&st.db, "superadmin")
+        .await
+        .expect("superadmin")
+        .map(|u| u.ver)
+        .unwrap_or(0);
+    let token = auth::issue(&st.jwt_secret, "superadmin", ver).expect("jwt");
+    let mut headers = HeaderMap::new();
+    let value = format!("Bearer {token}").parse().expect("bearer");
+    headers.insert(header::AUTHORIZATION, value);
+    headers
+}
+
+async fn fixture() -> Option<Fix> {
+    let db = octo().await?;
+    db.migrate().await.expect("migrate");
+    let st = AppState { db: Arc::new(db), jwt_secret: "mfg-test-secret".into() };
+    let company = form::active_or_one(&st, "superadmin").await.expect("активна фирма");
+    purge(&st, company).await;
+    let (date, fy) = test_date(&st, company).await;
+    let headers = auth_headers(&st).await;
+    let a302 = account(&st, company, "302").await;
+    let a303 = account(&st, company, "303").await;
+    let a60101 = account(&st, company, "60101").await;
+    let a611 = account(&st, company, "611").await;
+    let a701 = account(&st, company, "701").await;
+    ensure_rule(&st, company, "material", a302, a60101, 0).await;
+    ensure_rule(&st, company, "production", a303, a701, a611).await;
+    let mat = product(&st, company, "Тест Материал М", MAT_CODE, a302, 0).await;
+    let mat2 = product(&st, company, "Тест Материал 2 М", MAT2_CODE, a302, 0).await;
+    let out = product(&st, company, "Тест Продукт М", OUT_CODE, a303, a701).await;
+    let loc = location(&st, company).await;
+    opening(&st, company, mat, "10", "100.00", a302, fy).await;
+    opening(&st, company, mat2, "5", "10.00", a302, fy).await;
+    let (_, Json(r)) = recipes::create(
+        State(st.clone()),
+        headers.clone(),
+        Json(json!({
+            "name": RECIPE_NAME,
+            "output_product_id": out,
+            "output_quantity": "1",
+            "output_unit": "C62",
+            "lines": [{"product_id": mat, "quantity": "2", "unit": "C62", "wastage_percent": "0"}],
+        })),
+    )
+    .await
+    .expect("рецепта");
+    let recipe = r["id"].as_i64().expect("id на рецепта") as i32;
+    Some(Fix { st, headers, company, mat, mat2, out, loc, recipe, date, fy })
+}
+
+async fn account(st: &AppState, company: i32, number: &str) -> i32 {
+    let rows = invoice_read::qry(
+        &st.db,
+        &format!("SELECT id FROM accounts WHERE company_id = {company} AND number = {}", db::lit(number)),
+    )
+    .await
+    .expect("сметкоплан");
+    let row = rows.first().unwrap_or_else(|| panic!("няма сметка {number}"));
+    db::cell_i32(row)
+}
+
+async fn ensure_rule(st: &AppState, company: i32, kind: &str, inventory: i32, offset: i32, clearing: i32) {
+    let rows = invoice_read::qry(
+        &st.db,
+        &format!(
+            "SELECT id FROM stock_account_rules WHERE company_id = {company} AND kind = {} \
+             AND inventory_account_id = {inventory} AND offset_account_id = {offset}",
+            db::lit(kind)
+        ),
+    )
+    .await
+    .expect("правила");
+    if !rows.is_empty() {
+        return;
+    }
+    let id = invoice_read::nid(&st.db, "stock_account_rules").await.expect("id на правило");
+    invoice_read::exe(
+        &st.db,
+        &format!(
+            "INSERT INTO stock_account_rules (id, company_id, kind, inventory_account_id, offset_account_id, clearing_account_id) \
+             VALUES ({id}, {company}, {}, {inventory}, {offset}, {clearing})",
+            db::lit(kind)
+        ),
+    )
+    .await
+    .expect("правило");
+}
+
+async fn product(st: &AppState, company: i32, name: &str, code: &str, inventory: i32, revenue: i32) -> i32 {
+    let id = invoice_read::nid(&st.db, "products").await.expect("id на артикул");
+    invoice_read::exe(
+        &st.db,
+        &format!(
+            "INSERT INTO products (id, company_id, name, code, description, unit, price, cost_price, \
+             vat_rate, is_service, is_inventory, inventory_account_id, revenue_account_id, \
+             stock_quantity, stock_value, is_active) \
+             VALUES ({id}, {company}, {}, {}, '', 'C62', '0.00', '0.00', '20', 0, 1, {inventory}, {revenue}, '0', '0', 1)",
+            db::lit(name),
+            db::lit(code)
+        ),
+    )
+    .await
+    .expect("артикул");
+    id
+}
+
+async fn location(st: &AppState, company: i32) -> i32 {
+    let id = invoice_read::nid(&st.db, "company_locations").await.expect("id на обект");
+    invoice_read::exe(
+        &st.db,
+        &format!(
+            "INSERT INTO company_locations (id, company_id, name, location_type, is_main) \
+             VALUES ({id}, {company}, {}, 'warehouse', 0)",
+            db::lit(LOC_NAME)
+        ),
+    )
+    .await
+    .expect("обект");
+    id
+}
+
+async fn opening(st: &AppState, company: i32, pid: i32, qty: &str, debit: &str, account_id: i32, fy: i32) {
+    let id = invoice_read::nid(&st.db, "opening_balances").await.expect("id на салдо");
+    invoice_read::exe(
+        &st.db,
+        &format!(
+            "INSERT INTO opening_balances (id, company_id, fiscal_year, account_id, debit, credit, counterpart_id, product_id, quantity, description) \
+             VALUES ({id}, {company}, {fy}, {account_id}, {}, '0', 0, {pid}, {}, 'тестово начално салдо')",
+            db::lit(debit),
+            db::lit(qty)
+        ),
+    )
+    .await
+    .expect("начално салдо");
+}
+
+async fn purge(st: &AppState, company: i32) {
+    let mut pids = Vec::new();
+    for code in [MAT_CODE, MAT2_CODE, OUT_CODE] {
+        let rows = invoice_read::qry(
+            &st.db,
+            &format!("SELECT id FROM products WHERE company_id = {company} AND code = {}", db::lit(code)),
+        )
+        .await
+        .unwrap_or_default();
+        for r in &rows {
+            pids.push(db::cell_i32(r));
+        }
+    }
+    for pid in &pids {
+        let orders = invoice_read::qry(
+            &st.db,
+            &format!("SELECT id FROM production_orders WHERE company_id = {company} AND output_product_id = {pid}"),
+        )
+        .await
+        .unwrap_or_default();
+        for o in &orders {
+            let oid = db::cell_i32(o);
+            let entries = invoice_read::qry(
+                &st.db,
+                &format!("SELECT id FROM journal_entries WHERE company_id = {company} AND document_type = 'production' AND document_id = {oid}"),
+            )
+            .await
+            .unwrap_or_default();
+            for e in &entries {
+                let _ = invoice_read::wipe_journal(&st.db, db::cell_i32(e)).await;
+            }
+            let _ = invoice_read::exe(&st.db, &format!("DELETE FROM production_order_lines WHERE order_id = {oid}")).await;
+            let _ = invoice_read::exe(&st.db, &format!("DELETE FROM audit_logs WHERE entity_type = 'production_order' AND entity_id = {oid}")).await;
+            let _ = invoice_read::exe(&st.db, &format!("DELETE FROM production_orders WHERE id = {oid}")).await;
+        }
+        let _ = invoice_read::exe(&st.db, &format!("DELETE FROM opening_balances WHERE product_id = {pid}")).await;
+        let _ = invoice_read::exe(&st.db, &format!("DELETE FROM inventory_lots WHERE product_id = {pid}")).await;
+        let _ = invoice_read::exe(&st.db, &format!("DELETE FROM product_extra WHERE id = {pid}")).await;
+        let _ = invoice_read::exe(&st.db, &format!("DELETE FROM products WHERE id = {pid}")).await;
+    }
+    let recipes = invoice_read::qry(
+        &st.db,
+        &format!("SELECT id FROM recipes WHERE company_id = {company} AND name = {}", db::lit(RECIPE_NAME)),
+    )
+    .await
+    .unwrap_or_default();
+    for r in &recipes {
+        let rid = db::cell_i32(r);
+        let _ = invoice_read::exe(&st.db, &format!("DELETE FROM recipe_lines WHERE recipe_id = {rid}")).await;
+        let _ = invoice_read::exe(&st.db, &format!("DELETE FROM recipes WHERE id = {rid}")).await;
+    }
+    let _ = invoice_read::exe(
+        &st.db,
+        &format!("DELETE FROM company_locations WHERE company_id = {company} AND name = {}", db::lit(LOC_NAME)),
+    )
+    .await;
+}
+
+async fn create_order(f: &Fix, qty: &str) -> Value {
+    let (status, Json(v)) = mfg::create(
+        State(f.st.clone()),
+        f.headers.clone(),
+        Json(json!({
+            "recipe_id": f.recipe,
+            "quantity": qty,
+            "location_id": f.loc,
+            "order_date": f.date,
+            "notes": "тест",
+        })),
+    )
+    .await
+    .expect("поръчка");
+    assert_eq!(status, StatusCode::CREATED);
+    v
+}
+
+async fn preview(f: &Fix, oid: i32) -> Value {
+    let Json(v) = mfg::preview(State(f.st.clone()), f.headers.clone(), Path(oid))
+        .await
+        .expect("преглед");
+    v
+}
+
+async fn patch(f: &Fix, oid: i32, body: Value) -> Result<Value, ApiError> {
+    mfg::update(State(f.st.clone()), f.headers.clone(), Path(oid), Json(body))
+        .await
+        .map(|Json(v)| v)
+}
+
+async fn confirm(f: &Fix, oid: i32) -> Result<Value, ApiError> {
+    mfg::confirm(State(f.st.clone()), f.headers.clone(), Path(oid))
+        .await
+        .map(|Json(v)| v)
+}
+
+async fn sides(st: &AppState, company: i32, oid: i32) -> Vec<(String, String, i128)> {
+    let entries = invoice_read::qry(
+        &st.db,
+        &format!("SELECT id FROM journal_entries WHERE company_id = {company} AND document_type = 'production' AND document_id = {oid}"),
+    )
+    .await
+    .expect("дневник");
+    let mut out = Vec::new();
+    for e in &entries {
+        let eid = db::cell_i32(e);
+        let lines = invoice_read::qry(
+            &st.db,
+            &format!("SELECT account_number, direction, amount FROM journal_lines WHERE entry_id = {eid} ORDER BY id"),
+        )
+        .await
+        .expect("редове");
+        for l in &lines {
+            out.push((db::cell_str(l, 0), db::cell_str(l, 1), dec::or0(&db::cell_str(l, 2))));
+        }
+    }
+    out
+}
+
+async fn assert_stock(f: &Fix, pid: i32, qty: &str) {
+    let rows = invoice_read::qry(
+        &f.st.db,
+        &format!("SELECT stock_quantity FROM products WHERE id = {pid}"),
+    )
+    .await
+    .expect("склад");
+    let row = rows.first().expect("артикулът липсва");
+    assert_eq!(dec::or0(&db::cell_str(row, 0)), dec::or0(qty), "количеството не съвпада");
+}
+
+fn num(v: &Value, key: &str) -> i128 {
+    dec::or0(v[key].as_str().unwrap_or(""))
+}
+
+/// Прегледът смята същата цена като преизчислението; корекцията важи за
+/// поръчката, а смяната на броя продукти връща нормите. Недостигът спира
+/// потвърждението. Контировката минава през разходната сметка 60101.
+#[tokio::test]
+async fn mfg_preview_correction_and_confirm() {
+    let _lock = crate::fiscal_check::LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+
+    let order = create_order(&f, "3").await;
+    let oid = order["id"].as_i64().expect("id") as i32;
+    assert_eq!(order["status"].as_str(), Some("draft"));
+    let mut line_id = order["lines"][0]["id"].as_i64().expect("ред") as i32;
+    assert_eq!(num(&order["lines"][0], "quantity"), dec::or0("6"));
+    assert_eq!(num(&order["lines"][0], "recipe_quantity"), dec::or0("6"));
+
+    let p = preview(&f, oid).await;
+    assert_eq!(p["shortage"].as_bool(), Some(false));
+    assert_eq!(num(&p["lines"][0], "need"), dec::or0("6"));
+    assert_eq!(num(&p["lines"][0], "available"), dec::or0("10"));
+    assert_eq!(num(&p["lines"][0], "missing"), 0);
+    assert_eq!(p["lines"][0]["unit_cost"].as_str(), Some("10.000000"));
+    assert_eq!(p["total_cost"].as_str(), Some("60.00"));
+    assert_eq!(p["unit_cost"].as_str(), Some("20.000000"));
+    let entries = p["entries"].as_array().expect("контировка");
+    assert_eq!(entries.len(), 3);
+    assert_eq!(entries[0]["debit_number"].as_str(), Some("60101"));
+    assert_eq!(entries[0]["credit_number"].as_str(), Some("302"));
+    assert_eq!(entries[0]["amount"].as_str(), Some("60.00"));
+    assert_eq!(entries[1]["debit_number"].as_str(), Some("611"));
+    assert_eq!(entries[1]["credit_number"].as_str(), Some("60101"));
+    assert_eq!(entries[2]["debit_number"].as_str(), Some("303"));
+    assert_eq!(entries[2]["credit_number"].as_str(), Some("611"));
+    assert_eq!(p["entries_note"].as_str(), Some(""));
+
+    // корекция на фактически вложеното: нормата остава за историята
+    let upd = patch(&f, oid, json!({"lines": [{"id": line_id, "product_id": f.mat, "quantity": "7"}]}))
+        .await
+        .expect("корекция");
+    assert_eq!(num(&upd["lines"][0], "quantity"), dec::or0("7"));
+    assert_eq!(num(&upd["lines"][0], "recipe_quantity"), dec::or0("6"));
+    let p = preview(&f, oid).await;
+    assert_eq!(p["total_cost"].as_str(), Some("70.00"));
+
+    // смяна на произведеното количество → корекциите отпадат, нормите се връщат
+    let upd = patch(&f, oid, json!({"quantity": "2"})).await.expect("смяна на к-во");
+    line_id = upd["lines"][0]["id"].as_i64().expect("ред") as i32;
+    assert_eq!(num(&upd["lines"][0], "quantity"), dec::or0("4"));
+    assert_eq!(num(&upd["lines"][0], "recipe_quantity"), dec::or0("4"));
+
+    // недостигът спира цялото производство
+    patch(&f, oid, json!({"lines": [{"id": line_id, "product_id": f.mat, "quantity": "11"}]}))
+        .await
+        .expect("корекция над наличността");
+    let p = preview(&f, oid).await;
+    assert_eq!(p["shortage"].as_bool(), Some(true));
+    assert_eq!(num(&p["lines"][0], "missing"), dec::or0("1"));
+    let err = confirm(&f, oid).await.expect_err("недостигът трябва да спре");
+    assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(err.1["detail"].as_str().unwrap_or("").contains("недостиг"));
+
+    // връщаме вложеното и потвърждаваме
+    patch(&f, oid, json!({"lines": [{"id": line_id, "product_id": f.mat, "quantity": "4"}]}))
+        .await
+        .expect("корекция");
+    let done = confirm(&f, oid).await.expect("потвърждение");
+    assert_eq!(done["status"].as_str(), Some("completed"));
+    assert_eq!(done["material_cost"].as_str(), Some("40.00"));
+    assert_eq!(done["lines"][0]["amount"].as_str(), Some("40.00"));
+    assert_eq!(done["lines"][0]["unit_cost"].as_str(), Some("10.000000"));
+    let s = sides(&f.st, f.company, oid).await;
+    assert_eq!(
+        s,
+        vec![
+            ("60101".to_string(), "debit".to_string(), dec::or0("40.00")),
+            ("302".to_string(), "credit".to_string(), dec::or0("40.00")),
+            ("611".to_string(), "debit".to_string(), dec::or0("40.00")),
+            ("60101".to_string(), "credit".to_string(), dec::or0("40.00")),
+            ("303".to_string(), "debit".to_string(), dec::or0("40.00")),
+            ("611".to_string(), "credit".to_string(), dec::or0("40.00")),
+        ]
+    );
+    assert_stock(&f, f.mat, "6").await;
+    assert_stock(&f, f.out, "2").await;
+
+    // завършена поръчка не се редактира
+    let err = patch(&f, oid, json!({"notes": "опит"})).await.expect_err("завършена");
+    assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+    purge(&f.st, f.company).await;
+}
+
+/// Махнат материал от рецептата и добавен извън нея; guard-овете пазят
+/// поне един положителен ред и уникалност на артикулите.
+#[tokio::test]
+async fn mfg_added_removed_and_guards() {
+    let _lock = crate::fiscal_check::LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+
+    let order = create_order(&f, "1").await;
+    let oid = order["id"].as_i64().expect("id") as i32;
+    let line_id = order["lines"][0]["id"].as_i64().expect("ред") as i32;
+
+    // махаме рецептния ред и добавяме втори материал извън рецептата
+    let upd = patch(
+        &f,
+        oid,
+        json!({"lines": [
+            {"id": line_id, "product_id": f.mat, "quantity": "2", "removed": 1},
+            {"product_id": f.mat2, "quantity": "3"},
+        ]}),
+    )
+    .await
+    .expect("махнат + добавен");
+    assert_eq!(upd["lines"].as_array().expect("редове").len(), 2);
+    assert_eq!(upd["lines"][0]["removed"].as_i64(), Some(1));
+    assert_eq!(upd["lines"][1]["added"].as_i64(), Some(1));
+    let p = preview(&f, oid).await;
+    assert_eq!(p["lines"].as_array().expect("редове").len(), 1);
+    assert_eq!(p["lines"][0]["product_id"].as_i64(), Some(f.mat2 as i64));
+    assert_eq!(p["total_cost"].as_str(), Some("6.00"));
+
+    // добавен материал изчезва, когато се махне от списъка; рецептният се връща
+    let upd = patch(
+        &f,
+        oid,
+        json!({"lines": [{"id": line_id, "product_id": f.mat, "quantity": "2", "removed": 0}]}),
+    )
+    .await
+    .expect("връщане");
+    assert_eq!(upd["lines"].as_array().expect("редове").len(), 1);
+    assert_eq!(upd["lines"][0]["added"].as_i64(), Some(0));
+
+    // един и същ артикул на два реда се отказва
+    let err = patch(
+        &f,
+        oid,
+        json!({"lines": [
+            {"id": line_id, "product_id": f.mat, "quantity": "2"},
+            {"product_id": f.mat, "quantity": "1"},
+        ]}),
+    )
+    .await
+    .expect_err("дублиран артикул");
+    assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // всички редове махнати/нула → отказ
+    let err = patch(
+        &f,
+        oid,
+        json!({"lines": [{"id": line_id, "product_id": f.mat, "quantity": "2", "removed": 1}]}),
+    )
+    .await
+    .expect_err("няма активен материал");
+    assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // ред от рецептата не може да се изпусне от списъка
+    let err = patch(&f, oid, json!({"lines": [{"product_id": f.mat2, "quantity": "1"}]}))
+        .await
+        .expect_err("изпуснат рецептен ред");
+    assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // потвърждение с добавения материал: само той влиза в себестойността
+    patch(
+        &f,
+        oid,
+        json!({"lines": [
+            {"id": line_id, "product_id": f.mat, "quantity": "2", "removed": 1},
+            {"product_id": f.mat2, "quantity": "3"},
+        ]}),
+    )
+    .await
+    .expect("махнат + добавен");
+    let done = confirm(&f, oid).await.expect("потвърждение");
+    assert_eq!(done["material_cost"].as_str(), Some("6.00"));
+    let s = sides(&f.st, f.company, oid).await;
+    assert_eq!(
+        s,
+        vec![
+            ("60101".to_string(), "debit".to_string(), dec::or0("6.00")),
+            ("302".to_string(), "credit".to_string(), dec::or0("6.00")),
+            ("611".to_string(), "debit".to_string(), dec::or0("6.00")),
+            ("60101".to_string(), "credit".to_string(), dec::or0("6.00")),
+            ("303".to_string(), "debit".to_string(), dec::or0("6.00")),
+            ("611".to_string(), "credit".to_string(), dec::or0("6.00")),
+        ]
+    );
+    assert_stock(&f, f.mat, "10").await;
+    assert_stock(&f, f.mat2, "2").await;
+
+    purge(&f.st, f.company).await;
+}

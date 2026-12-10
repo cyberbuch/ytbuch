@@ -85,11 +85,17 @@ async fn rewrite_production(db: &Db, company: i32, products: &HashMap<i32, Meta>
         let mut ok = true;
         let mut sides = Vec::new();
         let mut total = 0i128;
+        let mut by_expense: Vec<(i32, i128)> = Vec::new();
         let costs: Vec<&CostRow> = books.made.iter().filter(|c| c.doc == order.id).collect();
         for cost in &costs {
             let Some(mat) = products.get(&cost.product) else { continue };
-            if stock_rules::material_inventory(rules, mat.inventory).is_none() {
+            let Some(mat_rule) = stock_rules::material_inventory(rules, mat.inventory) else {
                 warnings.push(format!("няма правило за материал за {}", mat.name));
+                ok = false;
+                break;
+            };
+            if mat_rule.offset_account_id <= 0 {
+                warnings.push(format!("правилото за материал няма разходна сметка ({})", mat.name));
                 ok = false;
                 break;
             }
@@ -97,16 +103,25 @@ async fn rewrite_production(db: &Db, company: i32, products: &HashMap<i32, Meta>
                 continue;
             }
             total = dec::add(total, cost.cost).unwrap_or(total);
-            let clearing = posting::by_id(db, company, rule.clearing_account_id).await?;
+            let expense = posting::by_id(db, company, mat_rule.offset_account_id).await?;
             let inv = posting::by_id(db, company, mat.inventory).await?;
-            sides.push(Side { account: clearing, direction: "debit", amount: money(cost.cost) });
+            sides.push(Side { account: expense.clone(), direction: "debit", amount: money(cost.cost) });
             sides.push(Side { account: inv, direction: "credit", amount: money(cost.cost) });
+            match by_expense.iter_mut().find(|(id, _)| *id == expense.id) {
+                Some((_, sum)) => *sum = dec::add(*sum, cost.cost).unwrap_or(*sum),
+                None => by_expense.push((expense.id, cost.cost)),
+            }
         }
         if !ok {
             continue;
         }
         if total != 0 {
             let clearing = posting::by_id(db, company, rule.clearing_account_id).await?;
+            for (expense_id, sum) in &by_expense {
+                let expense = posting::by_id(db, company, *expense_id).await?;
+                sides.push(Side { account: clearing.clone(), direction: "debit", amount: money(*sum) });
+                sides.push(Side { account: expense, direction: "credit", amount: money(*sum) });
+            }
             let inv = posting::by_id(db, company, out.inventory).await?;
             sides.push(Side { account: inv, direction: "debit", amount: money(total) });
             sides.push(Side { account: clearing, direction: "credit", amount: money(total) });

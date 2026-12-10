@@ -164,7 +164,10 @@ CREATE TABLE IF NOT EXISTS production_order_lines (
     quantity VARCHAR,
     unit VARCHAR,
     unit_cost VARCHAR,
-    amount VARCHAR
+    amount VARCHAR,
+    recipe_quantity VARCHAR,
+    removed INTEGER,
+    added INTEGER
 );
 CREATE TABLE IF NOT EXISTS dividend_distributions (
     id INTEGER PRIMARY KEY,

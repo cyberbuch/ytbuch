@@ -37,7 +37,7 @@ const TABLES: &[(&str, &str)] = &[
     ("recipes", "id:i,company_id:i,code,name,output_product_id:i,output_quantity,output_unit,notes,is_active:i"),
     ("recipe_lines", "id:i,recipe_id:i,product_id:i,quantity,unit,wastage_percent,line_no:i"),
     ("production_orders", "id:i,company_id:i,number,recipe_id:i,output_product_id:i,quantity,location_id:i,order_date,status,notes,material_cost,journal_entry_id:i"),
-    ("production_order_lines", "id:i,order_id:i,product_id:i,product_name,quantity,unit,unit_cost,amount"),
+    ("production_order_lines", "id:i,order_id:i,product_id:i,product_name,quantity,unit,unit_cost,amount,recipe_quantity,removed:i,added:i"),
     ("stock_account_rules", "id:i,company_id:i,kind,inventory_account_id:i,offset_account_id:i,clearing_account_id:i"),
     ("material_issues", "id:i,company_id:i,number,doc_date,location_id:i,status,notes,journal_entry_id:i"),
     ("material_issue_lines", "id:i,doc_id:i,product_id:i,quantity,unit_cost,amount,account_id:i,inventory_account_id:i,line_no:i"),

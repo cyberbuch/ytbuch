@@ -12,6 +12,7 @@ use crate::form::{self, active_or_one, auth_sub};
 use crate::invoice_read;
 use crate::pagination::{paginate, PageQuery};
 use crate::periods;
+use crate::posting;
 
 use crate::recipes;
 use crate::stock_replay;
@@ -68,6 +69,14 @@ pub async fn create(
         return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "рецептата е задължителна"));
     }
     let recipe = recipes::load_recipe(&st, recipe_id, company).await?;
+    let act = invoice_read::qry(
+        &st.db,
+        &format!("SELECT is_active FROM recipes WHERE id = {recipe_id} AND company_id = {company}"),
+    )
+    .await?;
+    if act.first().map(|r| cell_i32_at(r, 0)).unwrap_or(0) != 1 {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "рецептата не е активна"));
+    }
     let quantity = qty_of(&form::required(form::str_field(obj, "quantity")?, "quantity")?)?;
     if dec::or0(&quantity) <= 0 {
         return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "количеството трябва да е по-голямо от 0"));
@@ -113,6 +122,313 @@ pub async fn create(
     )
     .await;
     Ok((StatusCode::CREATED, Json(load_with_audit(&st, id, company).await?)))
+}
+
+/// Редакция на чернова: полета и корекции на фактически вложеното.
+/// Смяната на произведеното количество връща нормите — корекциите, махнатите
+/// и добавените материали отпадат, защото са в абсолютни количества.
+pub async fn update(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i32>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    let sub = auth_sub(&st, &headers)?;
+    let company = company(&st, &headers).await?;
+    let cur = load(&st, id, company).await?;
+    if cur.get("status").and_then(|v| v.as_str()) != Some("draft") {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "завършена поръчка не се редактира"));
+    }
+    let obj = form::object(&body)?;
+    let mut quantity = text(&cur, "quantity");
+    let mut location_id = int_of(&cur, "location_id");
+    let mut order_date = text(&cur, "order_date");
+    let mut notes = text(&cur, "notes");
+    if let Some(raw) = form::str_field(obj, "quantity")? {
+        let q = qty_of(&raw)?;
+        if dec::or0(&q) <= 0 {
+            return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "количеството трябва да е по-голямо от 0"));
+        }
+        quantity = q;
+    }
+    if let Some(loc) = form::i32_field(obj, "location_id")? {
+        form::ensure_ref(&st.db, "company_locations", loc, company, "обектът").await?;
+        location_id = loc;
+    }
+    if let Some(d) = form::str_field(obj, "order_date")? {
+        order_date = d;
+    }
+    if let Some(n) = form::str_field(obj, "notes")? {
+        notes = n;
+    }
+    let qty_changed = quantity != text(&cur, "quantity");
+    invoice_read::exe(
+        &st.db,
+        &format!(
+            "UPDATE production_orders SET quantity = {}, location_id = {location_id}, order_date = {}, notes = {} WHERE id = {id}",
+            lit(&quantity), lit(&order_date), lit(&notes)
+        ),
+    )
+    .await?;
+    if qty_changed {
+        let recipe = recipes::load_recipe(&st, int_of(&cur, "recipe_id"), company).await?;
+        invoice_read::exe(&st.db, &format!("DELETE FROM production_order_lines WHERE order_id = {id}")).await?;
+        copy_lines(&st, id, company, &recipe, &quantity).await?;
+    } else if obj.contains_key("lines") {
+        apply_lines(&st, id, company, &cur, obj).await?;
+    }
+    let after = load(&st, id, company).await?;
+    let number = text(&after, "number");
+    let summary = format!("Редактирана поръчка за производство {number} ({order_date}), к-во {quantity}");
+    crate::audit::record(
+        &st.db,
+        company,
+        &sub,
+        "production_order",
+        id,
+        &number,
+        "update",
+        &summary,
+        "",
+        "0.00",
+        Some(&cur),
+        Some(&after),
+    )
+    .await;
+    Ok(Json(load_with_audit(&st, id, company).await?))
+}
+
+struct LineUpd {
+    line_id: i32,
+    product_id: i32,
+    name: String,
+    unit: String,
+    quantity: String,
+    recipe_quantity: String,
+    removed: i32,
+    added: i32,
+}
+
+/// Корекции по редовете: съществуващ ред пази нормата си, нов артикул се
+/// добавя извън рецептата. Ред от рецептата не се изтрива — маркира се „махнат“.
+async fn apply_lines(st: &AppState, id: i32, company: i32, cur: &Value, obj: &serde_json::Map<String, Value>) -> Result<(), ApiError> {
+    let arr = obj.get("lines").and_then(|v| v.as_array()).ok_or_else(|| api_err(StatusCode::UNPROCESSABLE_ENTITY, "lines трябва да е масив"))?;
+    let current = cur.get("lines").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let mut seen: Vec<i32> = Vec::new();
+    let mut active_any = false;
+    let mut kept: Vec<i32> = Vec::new();
+    let mut updates: Vec<LineUpd> = Vec::new();
+    for el in arr {
+        let line = el.as_object().ok_or_else(|| api_err(StatusCode::UNPROCESSABLE_ENTITY, "редът трябва да е обект"))?;
+        let line_id = form::i32_field(line, "id")?.unwrap_or(0);
+        let product_id = form::i32_field(line, "product_id")?.unwrap_or(0);
+        if product_id <= 0 {
+            return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "ред без артикул"));
+        }
+        if seen.contains(&product_id) {
+            return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "един и същ артикул не може да е на два реда"));
+        }
+        seen.push(product_id);
+        let quantity = qty_of(&form::required(form::str_field(line, "quantity")?, "quantity")?)?;
+        if dec::or0(&quantity) < 0 {
+            return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "количеството не може да е отрицателно"));
+        }
+        let removed = form::flag_field(line, "removed")?.unwrap_or(0);
+        if removed == 0 && dec::or0(&quantity) > 0 {
+            active_any = true;
+        }
+        if line_id > 0 {
+            let old = current
+                .iter()
+                .find(|c| c.get("id").and_then(|v| v.as_i64()) == Some(line_id as i64))
+                .ok_or_else(|| api_err(StatusCode::UNPROCESSABLE_ENTITY, "редът не е от тази поръчка"))?;
+            if old.get("product_id").and_then(|v| v.as_i64()).unwrap_or(0) != product_id as i64 {
+                return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "артикулът на съществуващ ред не се сменя"));
+            }
+            kept.push(line_id);
+            updates.push(LineUpd {
+                line_id,
+                product_id,
+                name: text(old, "product_name"),
+                unit: text(old, "unit"),
+                quantity,
+                recipe_quantity: text(old, "recipe_quantity"),
+                removed,
+                added: old.get("added").and_then(|v| v.as_i64()).unwrap_or(0) as i32,
+            });
+        } else {
+            form::ensure_ref(&st.db, "products", product_id, company, "артикулът").await?;
+            let (name, unit) = product_info(st, product_id, company).await?;
+            updates.push(LineUpd {
+                line_id: 0,
+                product_id,
+                name,
+                unit,
+                quantity,
+                recipe_quantity: "0".into(),
+                removed,
+                added: 1,
+            });
+        }
+    }
+    if !active_any {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "поне един материал трябва да остане с положително количество"));
+    }
+    for c in &current {
+        if c.get("added").and_then(|v| v.as_i64()).unwrap_or(0) == 0 {
+            let cid = c.get("id").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+            if !kept.contains(&cid) {
+                return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "ред от рецептата се маркира като махнат, не се изтрива"));
+            }
+        }
+    }
+    invoice_read::exe(&st.db, &format!("DELETE FROM production_order_lines WHERE order_id = {id}")).await?;
+    for u in updates {
+        let lid = if u.line_id > 0 { u.line_id } else { invoice_read::nid(&st.db, "production_order_lines").await? };
+        invoice_read::exe(
+            &st.db,
+            &format!(
+                "INSERT INTO production_order_lines (id, order_id, product_id, product_name, quantity, unit, unit_cost, amount, recipe_quantity, removed, added) \
+                 VALUES ({lid}, {id}, {}, {}, {}, {}, '0.000000', '0.00', {}, {}, {})",
+                u.product_id, lit(&u.name), lit(&u.quantity), lit(&u.unit), lit(&u.recipe_quantity), u.removed, u.added
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+async fn product_info(st: &AppState, id: i32, company: i32) -> Result<(String, String), ApiError> {
+    let rows = invoice_read::qry(
+        &st.db,
+        &format!("SELECT name, unit FROM products WHERE id = {id} AND company_id = {company}"),
+    )
+    .await?;
+    let Some(row) = rows.first() else {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "артикулът не е намерен"));
+    };
+    Ok((cell_str(row, 0), cell_str(row, 1)))
+}
+
+/// Преглед преди производство: Нужно–Налично–Липсва към датата, очаквана
+/// себестойност и контировка. Нищо не се записва.
+pub async fn preview(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i32>,
+) -> Result<Json<Value>, ApiError> {
+    let company = company(&st, &headers).await?;
+    let cur = load(&st, id, company).await?;
+    let order_date = text(&cur, "order_date");
+    let location_id = int_of(&cur, "location_id");
+    let output_qty = dec::or0(&text(&cur, "quantity"));
+    let lines = cur.get("lines").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let (states, method) = stock_replay::states_before_production(&st.db, company, &order_date).await?;
+    let rules = stock_rules::load(&st.db, company).await?;
+    let mut rows = Vec::new();
+    let mut costs: Vec<(i32, i128)> = Vec::new();
+    let mut total = 0i128;
+    let mut shortage = false;
+    for line in &lines {
+        if line.get("removed").and_then(|v| v.as_i64()).unwrap_or(0) != 0 {
+            continue;
+        }
+        let pid = line.get("product_id").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let need = dec::or0(&text(line, "quantity"));
+        if pid <= 0 || need <= 0 {
+            continue;
+        }
+        let mut stt = states.get(&pid).cloned().unwrap_or_default();
+        let available = stock_replay::available_at(&stt, location_id, &method);
+        let (cost, miss) = stock_replay::issue(&mut stt, need, location_id, &method);
+        if miss > 0 {
+            shortage = true;
+        }
+        let covered = need - miss;
+        let unit = if covered > 0 { dec::div(cost, covered).unwrap_or(0) } else { 0 };
+        total = dec::add(total, cost).unwrap_or(total);
+        costs.push((pid, cost));
+        rows.push(json!({
+            "line_id": line.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+            "product_id": pid,
+            "product_name": text(line, "product_name"),
+            "need": dec::qty(need),
+            "available": dec::qty(available),
+            "missing": dec::qty(miss),
+            "unit_cost": dec::text(unit, 6),
+            "amount": dec::money(cost),
+        }));
+    }
+    let (entries, entries_note) = expected_entries(&st, company, &rules, int_of(&cur, "output_product_id"), &costs, total).await?;
+    let unit_cost = if output_qty > 0 { dec::text(dec::div(total, output_qty).unwrap_or(0), 6) } else { "0.000000".into() };
+    Ok(Json(json!({
+        "order_id": id,
+        "order_date": order_date,
+        "location_id": location_id,
+        "output_quantity": text(&cur, "quantity"),
+        "lines": rows,
+        "total_cost": dec::money(total),
+        "unit_cost": unit_cost,
+        "shortage": shortage,
+        "entries": entries,
+        "entries_note": entries_note,
+    })))
+}
+
+/// Очакваната контировка огледално на rewrite_production: Дт разходна сметка /
+/// Кт материал, Дт 611 / Кт разходната сметка, Дт продукция / Кт 611.
+async fn expected_entries(st: &AppState, company: i32, rules: &[stock_rules::Rule], output_id: i32, costs: &[(i32, i128)], total: i128) -> Result<(Vec<Value>, String), ApiError> {
+    let mut entries = Vec::new();
+    if output_id <= 0 || total == 0 {
+        return Ok((entries, String::new()));
+    }
+    let out = match stock_rules::named(&st.db, output_id, company).await {
+        Ok(o) => o,
+        Err(_) => return Ok((entries, "изходният артикул не е намерен".into())),
+    };
+    let Some(rule) = stock_rules::pair(rules, "production", out.inventory, out.revenue) else {
+        return Ok((entries, format!("няма правило за продукция за {}", out.name)));
+    };
+    if rule.clearing_account_id <= 0 {
+        return Ok((entries, "правилото за продукция няма междинна сметка".into()));
+    }
+    let clearing = posting::by_id(&st.db, company, rule.clearing_account_id).await?;
+    let mut by_expense: Vec<(posting::Acct, i128)> = Vec::new();
+    for (pid, cost) in costs {
+        if *cost == 0 {
+            continue;
+        }
+        let Ok(mat) = stock_rules::named(&st.db, *pid, company).await else { continue };
+        let Some(mat_rule) = stock_rules::material_inventory(rules, mat.inventory) else {
+            return Ok((entries, format!("няма правило за материал за {}", mat.name)));
+        };
+        if mat_rule.offset_account_id <= 0 {
+            return Ok((entries, format!("правилото за материал няма разходна сметка ({})", mat.name)));
+        }
+        let expense = posting::by_id(&st.db, company, mat_rule.offset_account_id).await?;
+        let inv = posting::by_id(&st.db, company, mat.inventory).await?;
+        entries.push(entry_json(&expense, &inv, *cost));
+        match by_expense.iter_mut().find(|(a, _)| a.id == expense.id) {
+            Some((_, sum)) => *sum = dec::add(*sum, *cost).unwrap_or(*sum),
+            None => by_expense.push((expense, *cost)),
+        }
+    }
+    for (expense, sum) in &by_expense {
+        entries.push(entry_json(&clearing, expense, *sum));
+    }
+    let inv = posting::by_id(&st.db, company, out.inventory).await?;
+    entries.push(entry_json(&inv, &clearing, total));
+    Ok((entries, String::new()))
+}
+
+fn entry_json(debit: &posting::Acct, credit: &posting::Acct, amount: i128) -> Value {
+    json!({
+        "debit_number": debit.number,
+        "debit_name": debit.name,
+        "credit_number": credit.number,
+        "credit_name": credit.name,
+        "amount": dec::money(amount),
+    })
 }
 
 pub async fn delete(
@@ -166,13 +482,37 @@ pub async fn confirm(
     if output_id <= 0 {
         return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "липсва изходен артикул"));
     }
-    let lines = cur.get("lines").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let lines: Vec<Value> = cur
+        .get("lines")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|l| l.get("removed").and_then(|v| v.as_i64()).unwrap_or(0) == 0 && dec::or0(&text(l, "quantity")) > 0)
+        .collect();
     if lines.is_empty() {
         return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "поръчката няма материали"));
     }
     let order_date = text(&cur, "order_date");
     periods::assert_open(&st.db, company, &order_date).await?;
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    if order_date > today {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "датата на производството не може да е бъдеща"));
+    }
     stock_rules::check_production(&st.db, company, output_id, &lines).await?;
+    let (states, method) = stock_replay::states_before_production(&st.db, company, &order_date).await?;
+    for line in &lines {
+        let pid = line.get("product_id").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+        let need = dec::or0(&text(line, "quantity"));
+        let mut stt = states.get(&pid).cloned().unwrap_or_default();
+        let (_, miss) = stock_replay::issue(&mut stt, need, location_id, &method);
+        if miss > 0 {
+            return Err(api_err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("недостиг на {}: липсват {}", text(line, "product_name"), dec::qty(miss)),
+            ));
+        }
+    }
     invoice_read::exe(
         &st.db,
         &format!("UPDATE production_orders SET status = 'completed', material_cost = '0.00', journal_entry_id = 0 WHERE id = {id}"),
@@ -224,9 +564,9 @@ async fn copy_lines(st: &AppState, order_id: i32, company: i32, recipe: &recipes
         invoice_read::exe(
             &st.db,
             &format!(
-                "INSERT INTO production_order_lines (id, order_id, product_id, product_name, quantity, unit, unit_cost, amount) \
-                 VALUES ({id}, {order_id}, {}, {}, {}, {}, '0.000000', '0.00')",
-                line.product_id, lit(&name), lit(&need), lit(&line.unit)
+                "INSERT INTO production_order_lines (id, order_id, product_id, product_name, quantity, unit, unit_cost, amount, recipe_quantity, removed, added) \
+                 VALUES ({id}, {order_id}, {}, {}, {}, {}, '0.000000', '0.00', {}, 0, 0)",
+                line.product_id, lit(&name), lit(&need), lit(&line.unit), lit(&need)
             ),
         )
         .await?;
@@ -288,7 +628,7 @@ async fn one(st: &AppState, row: &crate::db::Row, with_lines: bool) -> Result<Va
         let rows = invoice_read::qry(
             &st.db,
             &format!(
-                "SELECT id, product_id, product_name, quantity, unit, unit_cost, amount \
+                "SELECT id, product_id, product_name, quantity, unit, unit_cost, amount, recipe_quantity, removed, added \
                  FROM production_order_lines WHERE order_id = {id} ORDER BY id"
             ),
         )
@@ -301,6 +641,9 @@ async fn one(st: &AppState, row: &crate::db::Row, with_lines: bool) -> Result<Va
             "unit": cell_str(r, 4),
             "unit_cost": cell_str(r, 5),
             "amount": cell_str(r, 6),
+            "recipe_quantity": cell_str(r, 7),
+            "removed": cell_i32_at(r, 8),
+            "added": cell_i32_at(r, 9),
         })).collect::<Vec<_>>());
     }
     Ok(item)

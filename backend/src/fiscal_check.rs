@@ -37,8 +37,8 @@ const MARK_NOS: &[&str] = &[BUY_NO, SELL_NO, "T-GA-BUY", "T-GA-SELL", "T-GB-BUY"
 const MARK_CODES: &[&str] = &[PROD_CODE, "TST-GOODS-A", "TST-GOODS-B", "TST-MAT-AUTO", "TST-MAT-SELL"];
 
 /// `next_id` е MAX(id)+1 — паралелните тестове биха разменили id-тата.
-/// Всички тестове минават една по една през тази ключалка.
-static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+/// Всички тестове минават една по една през тази ключалка (и в mfg_check).
+pub(crate) static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn octo() -> Option<Db> {
     let url = std::env::var("YTBUCH_DATABASE_URL").unwrap_or_else(|_| {

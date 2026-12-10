@@ -1,0 +1,438 @@
+"use client";
+
+// Преглед и производство на поръчка: корекции на фактически вложеното,
+// наличност към датата (Нужно–Налично–Липсва) и очаквана контировка.
+// Черновата се редактира; завършената поръчка е само за четене.
+
+import { useCallback, useEffect, useState } from "react";
+import { api } from "../lib/api";
+import { formatBgDate } from "../lib/dates";
+import { CompanyLocation } from "../lib/locations";
+import { useI18n } from "./I18nProvider";
+import { unitSymbol } from "../lib/units";
+
+export interface Product {
+  id: number;
+  name: string;
+  code: string;
+  unit: string;
+  is_inventory: number;
+  stock_quantity: string;
+}
+
+export interface OrderLine {
+  id: number;
+  product_id: number;
+  product_name: string;
+  quantity: string;
+  unit: string;
+  unit_cost: string;
+  amount: string;
+  recipe_quantity: string;
+  removed: number;
+  added: number;
+}
+
+export interface Order {
+  id: number;
+  number: string;
+  recipe_id: number;
+  output_product_id: number;
+  quantity: string;
+  location_id: number;
+  order_date: string;
+  status: string;
+  notes: string;
+  material_cost: string;
+  lines?: OrderLine[];
+}
+
+interface PreviewLine {
+  line_id: number;
+  product_id: number;
+  product_name: string;
+  need: string;
+  available: string;
+  missing: string;
+  unit_cost: string;
+  amount: string;
+}
+
+interface PreviewEntry {
+  debit_number: string;
+  debit_name: string;
+  credit_number: string;
+  credit_name: string;
+  amount: string;
+}
+
+interface Preview {
+  lines: PreviewLine[];
+  total_cost: string;
+  unit_cost: string;
+  shortage: boolean;
+  entries: PreviewEntry[];
+  entries_note: string;
+}
+
+function money(raw: string | undefined): string {
+  const n = Number(String(raw ?? "").replace(",", "."));
+  if (!Number.isFinite(n)) return raw || "0";
+  return n.toLocaleString("bg-BG", { minimumFractionDigits: 2, maximumFractionDigits: 4 });
+}
+
+function num(raw: string | undefined): number {
+  const n = Number(String(raw ?? "").replace(",", "."));
+  return Number.isFinite(n) ? n : 0;
+}
+
+function pname(products: Product[], id: number): string {
+  const p = products.find((x) => x.id === id);
+  return p ? `${p.code ? p.code + " " : ""}${p.name}` : `#${id}`;
+}
+
+interface Props {
+  order: Order;
+  products: Product[];
+  locations: CompanyLocation[];
+  onClose: () => void;
+  onUpdated: (o: Order) => void;
+  onReload: () => Promise<void>;
+}
+
+export function ProductionOrderDetail({ order, products, locations, onClose, onUpdated, onReload }: Props) {
+  const { t } = useI18n();
+  const draft = order.status === "draft";
+  const [head, setHead] = useState({
+    quantity: order.quantity,
+    location_id: order.location_id,
+    order_date: order.order_date,
+    notes: order.notes,
+  });
+  const [lines, setLines] = useState<OrderLine[]>(order.lines ?? []);
+  const [preview, setPreview] = useState<Preview | null>(null);
+  const [dirty, setDirty] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  const [showEntries, setShowEntries] = useState(false);
+  const [addMat, setAddMat] = useState({ product_id: 0, quantity: "1" });
+
+  useEffect(() => {
+    setHead({ quantity: order.quantity, location_id: order.location_id, order_date: order.order_date, notes: order.notes });
+    setLines(order.lines ?? []);
+    setDirty(false);
+    setError("");
+  }, [order]);
+
+  const fetchPreview = useCallback(async (id: number) => {
+    try {
+      const p = await api.get<Preview>(`/v1/production-orders/${id}/preview`);
+      setPreview(p);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (draft) void fetchPreview(order.id);
+    else setPreview(null);
+  }, [order.id, draft, fetchPreview]);
+
+  const save = async (): Promise<Order | null> => {
+    setSaving(true);
+    setError("");
+    try {
+      const payload = {
+        quantity: head.quantity.replace(",", "."),
+        location_id: Number(head.location_id),
+        order_date: head.order_date,
+        notes: head.notes,
+        lines: lines.map((l) => ({
+          id: l.id > 0 ? l.id : undefined,
+          product_id: l.product_id,
+          quantity: l.quantity.replace(",", "."),
+          removed: l.removed,
+        })),
+      };
+      const upd = await api.patch<Order>(`/v1/production-orders/${order.id}`, payload);
+      onUpdated(upd);
+      setLines(upd.lines ?? []);
+      setHead({ quantity: upd.quantity, location_id: upd.location_id, order_date: upd.order_date, notes: upd.notes });
+      setDirty(false);
+      await fetchPreview(order.id);
+      return upd;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      return null;
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const produce = async () => {
+    const upd = await save();
+    if (!upd) return;
+    setSaving(true);
+    setError("");
+    try {
+      const done = await api.post<Order>(`/v1/production-orders/${order.id}/confirm`);
+      onUpdated(done);
+      await onReload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+      await fetchPreview(order.id);
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const del = async () => {
+    if (!window.confirm(t("common.confirmDelete"))) return;
+    try {
+      await api.del(`/v1/production-orders/${order.id}`);
+      onClose();
+      await onReload();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const setLine = (i: number, patch: Partial<OrderLine>) => {
+    setLines(lines.map((l, j) => (j === i ? { ...l, ...patch } : l)));
+    setDirty(true);
+  };
+
+  const removeLine = (i: number) => {
+    const l = lines[i];
+    if (l.added) {
+      setLines(lines.filter((_, j) => j !== i));
+    } else {
+      setLine(i, { removed: 1 });
+      return;
+    }
+    setDirty(true);
+  };
+
+  const addMaterial = () => {
+    const p = products.find((x) => x.id === addMat.product_id);
+    if (!p || num(addMat.quantity) <= 0) return;
+    if (lines.some((l) => l.product_id === p.id)) return;
+    setLines([
+      ...lines,
+      {
+        id: 0,
+        product_id: p.id,
+        product_name: p.name,
+        quantity: addMat.quantity.replace(",", "."),
+        unit: p.unit,
+        unit_cost: "0",
+        amount: "0",
+        recipe_quantity: "0",
+        removed: 0,
+        added: 1,
+      },
+    ]);
+    setAddMat({ product_id: 0, quantity: "1" });
+    setDirty(true);
+  };
+
+  const pv = (l: OrderLine): PreviewLine | undefined =>
+    preview?.lines.find((x) => (l.id > 0 ? x.line_id === l.id : x.product_id === l.product_id));
+
+  const invProducts = products.filter((p) => p.is_inventory);
+  const shortage = preview?.shortage ?? false;
+
+  return (
+    <div>
+      <div className="page-head">
+        <h1 className="page-title">
+          {t("mfg.order")} {order.number}
+        </h1>
+        <div className="icon-actions">
+          <button className="btn" onClick={onClose}>{t("common.back")}</button>
+          {draft && (
+            <>
+              <button className="btn" disabled={saving} onClick={() => void save()}>{t("mfg.save_draft")}</button>
+              <button className="btn btn-primary" disabled={saving || (shortage && !dirty)} onClick={() => void produce()}>
+                {t("mfg.produce")}
+              </button>
+              <button className="btn btn-danger" disabled={saving} onClick={() => void del()}>{t("common.delete")}</button>
+            </>
+          )}
+        </div>
+      </div>
+      {error && <div className="error-text">{error}</div>}
+
+      <div className="card content" style={{ marginBottom: 18 }}>
+        <div className="muted">
+          {t(`mfg.status.${order.status}`)} · {formatBgDate(order.order_date)} ·{" "}
+          {locations.find((l) => l.id === order.location_id)?.name ?? order.location_id}
+        </div>
+        {draft ? (
+          <div className="form-grid" style={{ marginTop: 10 }}>
+            <div className="field">
+              <label className="label">{t("mfg.output")}</label>
+              <div className="input" style={{ background: "transparent" }}>{pname(products, order.output_product_id)}</div>
+            </div>
+            <div className="field">
+              <label className="label">{t("mfg.qty")} *</label>
+              <input className="input" value={head.quantity} onChange={(e) => { setHead({ ...head, quantity: e.target.value }); setDirty(true); }} />
+            </div>
+            <div className="field">
+              <label className="label">{t("mfg.location")} *</label>
+              <select className="input" value={head.location_id} onChange={(e) => { setHead({ ...head, location_id: Number(e.target.value) }); setDirty(true); }}>
+                {locations.map((l) => (
+                  <option key={l.id} value={l.id}>{l.name}</option>
+                ))}
+              </select>
+            </div>
+            <div className="field">
+              <label className="label">{t("mfg.date")}</label>
+              <input className="input" type="date" value={head.order_date} onChange={(e) => { setHead({ ...head, order_date: e.target.value }); setDirty(true); }} />
+            </div>
+          </div>
+        ) : (
+          <p>
+            {t("mfg.output")}: {pname(products, order.output_product_id)} × {money(order.quantity)}
+          </p>
+        )}
+        {draft && <p className="muted" style={{ margin: "8px 0 0" }}>{t("mfg.qty_reset_hint")}</p>}
+        {!draft && (
+          <p>
+            {t("mfg.material_cost")}: {money(order.material_cost)}
+          </p>
+        )}
+      </div>
+
+      {draft && shortage && !dirty && <div className="error-text" style={{ marginBottom: 12 }}>{t("mfg.shortage")}</div>}
+      {draft && dirty && <div className="muted" style={{ marginBottom: 12 }}>{t("mfg.unsaved")}</div>}
+
+      <div className="card">
+        <div className="content table-wrap">
+          <table className="table">
+            <thead>
+              <tr>
+                <th>{t("mfg.material")}</th>
+                <th className="num">{t("mfg.norm")}</th>
+                <th className="num">{t("mfg.actual")}</th>
+                <th>{t("mfg.unit")}</th>
+                {draft && <th className="num">{t("mfg.available")}</th>}
+                {draft && <th className="num">{t("mfg.missing")}</th>}
+                <th className="num">{t("mfg.unit_cost")}</th>
+                <th className="num">{t("mfg.amount")}</th>
+                {draft && <th />}
+              </tr>
+            </thead>
+            <tbody>
+              {lines.map((l, i) => {
+                const p = pv(l);
+                const corrected = num(l.recipe_quantity) > 0 && num(l.quantity) !== num(l.recipe_quantity);
+                const missing = num(p?.missing) > 0;
+                return (
+                  <tr key={l.id > 0 ? l.id : `new-${l.product_id}`} style={l.removed ? { opacity: 0.55 } : undefined}>
+                    <td style={l.removed ? { textDecoration: "line-through" } : undefined}>
+                      {l.product_name || pname(products, l.product_id)}
+                      {l.removed ? ` (${t("mfg.removed")})` : l.added ? ` (${t("mfg.added")})` : ""}
+                    </td>
+                    <td className="num">{num(l.recipe_quantity) > 0 ? money(l.recipe_quantity) : "—"}</td>
+                    <td className="num">
+                      {draft && !l.removed ? (
+                        <input
+                          className="input"
+                          style={{ maxWidth: 110, textAlign: "right" }}
+                          value={l.quantity}
+                          onChange={(e) => setLine(i, { quantity: e.target.value })}
+                        />
+                      ) : (
+                        money(l.quantity)
+                      )}
+                      {draft && !l.removed && corrected && (
+                        <button type="button" className="btn btn-sm" style={{ marginLeft: 6 }} onClick={() => setLine(i, { quantity: l.recipe_quantity })}>
+                          {t("mfg.return_norm")}
+                        </button>
+                      )}
+                    </td>
+                    <td>{unitSymbol(l.unit)}</td>
+                    {draft && <td className="num">{p ? money(p.available) : "—"}</td>}
+                    {draft && (
+                      <td className="num" style={missing ? { color: "var(--danger, #c0392b)", fontWeight: 600 } : undefined}>
+                        {p ? money(p.missing) : "—"}
+                      </td>
+                    )}
+                    <td className="num">{money(draft ? p?.unit_cost ?? l.unit_cost : l.unit_cost)}</td>
+                    <td className="num">{money(draft ? p?.amount ?? l.amount : l.amount)}</td>
+                    {draft && (
+                      <td>
+                        {l.removed ? (
+                          <button type="button" className="btn btn-sm" onClick={() => setLine(i, { removed: 0 })}>{t("mfg.restore")}</button>
+                        ) : (
+                          <button type="button" className="btn btn-sm btn-danger" title={t("common.delete")} onClick={() => removeLine(i)}>✕</button>
+                        )}
+                      </td>
+                    )}
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        </div>
+        {draft && (
+          <div className="content" style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", paddingTop: 10 }}>
+            <select className="input" style={{ maxWidth: 280 }} value={addMat.product_id} onChange={(e) => setAddMat({ ...addMat, product_id: Number(e.target.value) })}>
+              <option value={0}>— {t("mfg.add_material")} —</option>
+              {invProducts
+                .filter((p) => !lines.some((l) => l.product_id === p.id))
+                .map((p) => (
+                  <option key={p.id} value={p.id}>{pname(products, p.id)}</option>
+                ))}
+            </select>
+            <input className="input" style={{ maxWidth: 100 }} value={addMat.quantity} onChange={(e) => setAddMat({ ...addMat, quantity: e.target.value })} />
+            <button type="button" className="btn btn-sm" disabled={!addMat.product_id || num(addMat.quantity) <= 0} onClick={addMaterial}>
+              + {t("mfg.add_material")}
+            </button>
+          </div>
+        )}
+      </div>
+
+      {draft && preview && (
+        <div className="card content" style={{ marginTop: 18 }}>
+          <p>
+            <strong>{t("mfg.total_cost")}: {money(preview.total_cost)}</strong>
+            {" · "}
+            {t("mfg.per_unit")}: {money(preview.unit_cost)}
+          </p>
+          {preview.entries_note && <div className="error-text">{preview.entries_note}</div>}
+          {preview.entries.length > 0 && (
+            <>
+              <button type="button" className="btn btn-sm" onClick={() => setShowEntries(!showEntries)}>
+                {showEntries ? "▾" : "▸"} {t("mfg.expected_entries")}
+              </button>
+              {showEntries && (
+                <div className="table-wrap" style={{ marginTop: 10 }}>
+                  <table className="table">
+                    <thead>
+                      <tr>
+                        <th>{t("mfg.debit")}</th>
+                        <th>{t("mfg.credit")}</th>
+                        <th className="num">{t("mfg.amount")}</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {preview.entries.map((e, i) => (
+                        <tr key={i}>
+                          <td>{e.debit_number} {e.debit_name}</td>
+                          <td>{e.credit_number} {e.credit_name}</td>
+                          <td className="num">{money(e.amount)}</td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      )}
+    </div>
+  );
+}

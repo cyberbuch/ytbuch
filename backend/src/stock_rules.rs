@@ -74,13 +74,13 @@ pub async fn material_line_allowed(
         || (cell_i32_at(row, 1) > 0 && cell_i32_at(row, 1) == offset))
 }
 
-struct Named {
-    name: String,
-    inventory: i32,
-    revenue: i32,
+pub(crate) struct Named {
+    pub(crate) name: String,
+    pub(crate) inventory: i32,
+    pub(crate) revenue: i32,
 }
 
-async fn named(db: &Db, id: i32, company: i32) -> Result<Named, ApiError> {
+pub(crate) async fn named(db: &Db, id: i32, company: i32) -> Result<Named, ApiError> {
     let rows = invoice_read::qry(
         db,
         &format!("SELECT name, inventory_account_id, revenue_account_id FROM products WHERE id = {id} AND company_id = {company}"),
@@ -115,11 +115,14 @@ pub async fn check_production(db: &Db, company: i32, output_id: i32, lines: &[Va
             return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "ред без артикул"));
         }
         let mat = named(db, pid, company).await?;
-        if material_inventory(&rules, mat.inventory).is_none() {
-            return Err(api_err(
-                StatusCode::UNPROCESSABLE_ENTITY,
-                format!("няма правило за материал за {}", mat.name),
-            ));
+        match material_inventory(&rules, mat.inventory) {
+            Some(r) if r.offset_account_id > 0 => {}
+            _ => {
+                return Err(api_err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("няма правило за материал (разходна сметка) за {}", mat.name),
+                ))
+            }
         }
     }
     Ok(())

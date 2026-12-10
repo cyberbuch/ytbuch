@@ -26,6 +26,17 @@ log "=== YottaDB startup beginning ==="
 log "ydb_dist=$ydb_dist ydb_gbldir=$ydb_gbldir"
 
 # ---------------------------------------------------------------------------
+# Rundown на споделената памет от предишен контейнер (volume-ът се преизползва).
+# %ydbjnlf.dat не се покрива от journal recovery-то и със stale shm блокира
+# всеки DDL (DROP/CREATE TABLE) с REQRUNDOWN. Без процеси в този момент е безопасно.
+# ---------------------------------------------------------------------------
+if "$YDB_DIST/mupip" rundown -file "$GBL_DIR/%ydbjnlf.dat" >>"$LOG_DIR/startup.log" 2>&1; then
+    log "Rundown %ydbjnlf.dat: OK"
+else
+    log "WARNING: rundown %ydbjnlf.dat failed (exit $?), continuing..."
+fi
+
+# ---------------------------------------------------------------------------
 # Journal recovery — продължаваме дори при грешка
 # ---------------------------------------------------------------------------
 log "Running journal recovery (non-fatal)..."

@@ -105,6 +105,8 @@ mod vat_line;
 #[cfg(test)]
 mod fiscal_check;
 #[cfg(test)]
+mod mfg_check;
+#[cfg(test)]
 mod session_check;
 
 use std::env;
@@ -464,8 +466,9 @@ async fn main() {
         .route("/v1/production-orders", get(mfg::index).post(mfg::create))
         .route(
             "/v1/production-orders/{id}",
-            get(mfg::show).delete(mfg::delete),
+            get(mfg::show).patch(mfg::update).delete(mfg::delete),
         )
+        .route("/v1/production-orders/{id}/preview", get(mfg::preview))
         .route("/v1/production-orders/{id}/confirm", post(mfg::confirm))
         .route(
             "/v1/dividend-distributions",

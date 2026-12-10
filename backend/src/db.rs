@@ -431,6 +431,7 @@ pub async fn migrate(db: &Client) -> DbResult<()> {
     ensure_journal_fx(db).await?;
     ensure_account_is_currency(db).await?;
     ensure_bank_format(db).await?;
+    ensure_production_line_norms(db).await?;
     insert_missing(
         db,
         "schema_migrations",
@@ -582,6 +583,50 @@ async fn ensure_bank_format(db: &Client) -> DbResult<()> {
                 cell_i32_at(r, 8),
                 cell_i32_at(r, 9),
                 lit(&cell_str(r, 10)),
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Octo няма ALTER: ако production_order_lines е без нормите и флаговете за
+/// корекции, презаписва се със запазване на редовете (нормата = текущото к-во).
+async fn ensure_production_line_norms(db: &Client) -> DbResult<()> {
+    if query(db, "SELECT recipe_quantity FROM production_order_lines WHERE id = 0").await.is_ok() {
+        return Ok(());
+    }
+    let rows = query(
+        db,
+        "SELECT id, order_id, product_id, product_name, quantity, unit, unit_cost, amount \
+         FROM production_order_lines ORDER BY id",
+    )
+    .await?;
+    exec(db, "DROP TABLE IF EXISTS production_order_lines").await?;
+    exec(
+        db,
+        "CREATE TABLE production_order_lines (id INTEGER PRIMARY KEY, order_id INTEGER, product_id INTEGER, \
+         product_name VARCHAR, quantity VARCHAR, unit VARCHAR, unit_cost VARCHAR, amount VARCHAR, \
+         recipe_quantity VARCHAR, removed INTEGER, added INTEGER)",
+    )
+    .await?;
+    for r in &rows {
+        let quantity = cell_str(r, 4);
+        exec(
+            db,
+            &format!(
+                "INSERT INTO production_order_lines (id, order_id, product_id, product_name, quantity, unit, \
+                 unit_cost, amount, recipe_quantity, removed, added) \
+                 VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, 0, 0)",
+                cell_i32_at(r, 0),
+                cell_i32_at(r, 1),
+                cell_i32_at(r, 2),
+                lit(&cell_str(r, 3)),
+                lit(&quantity),
+                lit(&cell_str(r, 5)),
+                lit(&cell_str(r, 6)),
+                lit(&cell_str(r, 7)),
+                lit(&quantity),
             ),
         )
         .await?;

@@ -55,20 +55,21 @@ pub(crate) struct Meta {
     pub(crate) auto_write_off: i32,
 }
 
-struct Lot {
-    loc: i32,
-    rem: i128,
+#[derive(Clone)]
+pub(crate) struct Lot {
+    pub(crate) loc: i32,
+    pub(crate) rem: i128,
     unit: i128,
     date: String,
     inv: i32,
     line: i32,
 }
 
-#[derive(Default)]
-struct State {
-    qty: i128,
-    val: i128,
-    lots: Vec<Lot>,
+#[derive(Default, Clone)]
+pub(crate) struct State {
+    pub(crate) qty: i128,
+    pub(crate) val: i128,
+    pub(crate) lots: Vec<Lot>,
 }
 
 pub(crate) struct ProdRow {
@@ -122,6 +123,40 @@ pub async fn explain(db: &Db, company: i32, until: &str) -> Result<Out, ApiError
     run(db, company, until, false).await
 }
 
+/// Състоянието на склада точно преди производствените движения на датата:
+/// началото, доставките и трансферите за деня са включени, а продажбите,
+/// ръчните изписвания и другите производства от същия ден — не. Така прегледът
+/// и проверката за недостиг виждат същата наличност и цена като самото производство.
+pub(crate) async fn states_before_production(db: &Db, company: i32, date: &str) -> Result<(HashMap<i32, State>, String), ApiError> {
+    let products = load_products(db, company).await?;
+    let (start_month, method) = company_setup(db, company).await?;
+    let mut items = Vec::new();
+    let mut dates = Vec::new();
+    load_invoices(db, company, &products, &mut items, &mut dates).await?;
+    load_production(db, company, &products, &mut items, &mut dates).await?;
+    load_transfers(db, company, &products, &mut items, &mut dates).await?;
+    load_issues(db, company, &products, &mut items, &mut dates).await?;
+    let (year, fy) = fy_start(date, start_month);
+    load_opening(db, company, year, &fy, &products, &mut items).await?;
+    items.retain(|it| {
+        (it.date.as_str() >= fy.as_str() && it.date.as_str() < date)
+            || (it.date.as_str() == date && it.rank < 3)
+    });
+    items.sort_by(|a, b| (&a.date, a.rank, a.seq).cmp(&(&b.date, b.rank, b.seq)));
+    let (_, _, _, states, _) = apply(&items, &products, &method);
+    Ok((states, method))
+}
+
+/// Наличност за изписване от обект: при WAC цялото количество на артикула,
+/// при FIFO/LIFO — само партидите в обекта (както ги вижда `issue`).
+pub(crate) fn available_at(st: &State, loc: i32, method: &str) -> i128 {
+    if method == "FIFO" || method == "LIFO" {
+        st.lots.iter().filter(|l| l.loc == loc && l.rem > 0).map(|l| l.rem).sum()
+    } else {
+        st.qty.max(0)
+    }
+}
+
 async fn run(db: &Db, company: i32, until: &str, write: bool) -> Result<Out, ApiError> {
     let products = load_products(db, company).await?;
     let (start_month, method) = company_setup(db, company).await?;
@@ -160,7 +195,7 @@ fn horizon_of(until: &str, dates: &[String]) -> String {
     h
 }
 
-fn fy_start(date: &str, start_month: i32) -> (i32, String) {
+pub(crate) fn fy_start(date: &str, start_month: i32) -> (i32, String) {
     let y: i32 = date.get(0..4).and_then(|s| s.parse().ok()).unwrap_or(2026);
     let m: i32 = date.get(5..7).and_then(|s| s.parse().ok()).unwrap_or(1);
     let sm = if (1..=12).contains(&start_month) { start_month } else { 1 };
@@ -274,7 +309,7 @@ fn receive(st: &mut State, q: i128, unit: i128, loc: i32, date: &str, inv: i32, 
     st.lots.push(Lot { loc, rem: q, unit, date: date.to_string(), inv, line });
 }
 
-fn issue(st: &mut State, q: i128, loc: i32, method: &str) -> (i128, i128) {
+pub(crate) fn issue(st: &mut State, q: i128, loc: i32, method: &str) -> (i128, i128) {
     if q <= 0 {
         return (0, 0);
     }
@@ -624,7 +659,7 @@ async fn load_production(db: &Db, company: i32, products: &HashMap<i32, Meta>, i
         let date = cell_str(r, 5);
         let lines = invoice_read::qry(
             db,
-            &format!("SELECT product_id, quantity FROM production_order_lines WHERE order_id = {id} ORDER BY id"),
+            &format!("SELECT product_id, quantity FROM production_order_lines WHERE order_id = {id} AND COALESCE(removed, 0) = 0 ORDER BY id"),
         )
         .await?;
         for (i, line) in lines.iter().enumerate() {

@@ -11,20 +11,11 @@ import { useI18n } from "../../components/I18nProvider";
 import { RequireAuth } from "../../components/RequireAuth";
 import { IconButton } from "../../components/IconButton";
 import { Pagination } from "../../components/Pagination";
-import { unitSymbol } from "../../lib/units";
+import { ProductionOrderDetail, Order, Product } from "../../components/ProductionOrderDetail";
 
 const PAGE_SIZE = 50;
 
 type Tab = "recipes" | "orders";
-
-interface Product {
-  id: number;
-  name: string;
-  code: string;
-  unit: string;
-  is_inventory: number;
-  stock_quantity: string;
-}
 
 interface RecipeLine {
   product_id: number;
@@ -41,31 +32,8 @@ interface Recipe {
   output_quantity: string;
   output_unit: string;
   notes: string;
+  is_active: number;
   lines?: RecipeLine[];
-}
-
-interface OrderLine {
-  id: number;
-  product_id: number;
-  product_name: string;
-  quantity: string;
-  unit: string;
-  unit_cost: string;
-  amount: string;
-}
-
-interface Order {
-  id: number;
-  number: string;
-  recipe_id: number;
-  output_product_id: number;
-  quantity: string;
-  location_id: number;
-  order_date: string;
-  status: string;
-  notes: string;
-  material_cost: string;
-  lines?: OrderLine[];
 }
 
 function money(raw: string | undefined): string {
@@ -235,32 +203,15 @@ function ProductionInner() {
     }
   };
 
-  const confirmOrder = async (id: number) => {
-    setSaving(true);
-    setError("");
-    try {
-      const d = await api.post<Order>(`/v1/production-orders/${id}/confirm`);
-      setDetail(d);
-      await load();
-    } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
-    } finally {
-      setSaving(false);
-    }
-  };
-
   const delOrder = async (id: number) => {
     if (!window.confirm(t("common.confirmDelete"))) return;
     try {
       await api.del(`/v1/production-orders/${id}`);
-      setDetail(null);
       await load();
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }
   };
-
-  const locName = (id: number) => locations.find((l) => l.id === id)?.name ?? String(id);
 
   const filteredRecipes = useMemo(() => {
     const s = q.trim().toLowerCase();
@@ -294,66 +245,14 @@ function ProductionInner() {
 
   if (detail) {
     return (
-      <div>
-        <div className="page-head">
-          <h1 className="page-title">
-            {t("mfg.order")} {detail.number}
-          </h1>
-          <div className="icon-actions">
-            <button className="btn" onClick={() => setDetail(null)}>{t("common.back")}</button>
-            {detail.status === "draft" && (
-              <>
-                <button className="btn btn-primary" disabled={saving} onClick={() => void confirmOrder(detail.id)}>
-                  {t("mfg.confirm")}
-                </button>
-                <button className="btn btn-danger" onClick={() => void delOrder(detail.id)}>
-                  {t("common.delete")}
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-        {error && <div className="error-text">{error}</div>}
-        <div className="card content" style={{ marginBottom: 18 }}>
-          <div className="muted">
-            {t(`mfg.status.${detail.status}`)} · {formatBgDate(detail.order_date)} · {locName(detail.location_id)}
-          </div>
-          <p>
-            {t("mfg.output")}: {pname(products, detail.output_product_id)} × {money(detail.quantity)}
-          </p>
-          {detail.status === "completed" && (
-            <p>
-              {t("mfg.material_cost")}: {money(detail.material_cost)}
-            </p>
-          )}
-        </div>
-        <div className="card">
-          <div className="content table-wrap">
-            <table className="table">
-              <thead>
-                <tr>
-                  <th>{t("mfg.material")}</th>
-                  <th className="num">{t("mfg.qty")}</th>
-                  <th>{t("mfg.unit")}</th>
-                  <th className="num">{t("mfg.unit_cost")}</th>
-                  <th className="num">{t("mfg.amount")}</th>
-                </tr>
-              </thead>
-              <tbody>
-                {(detail.lines ?? []).map((l) => (
-                  <tr key={l.id}>
-                    <td>{l.product_name || pname(products, l.product_id)}</td>
-                    <td className="num">{money(l.quantity)}</td>
-                    <td>{unitSymbol(l.unit)}</td>
-                    <td className="num">{money(l.unit_cost)}</td>
-                    <td className="num">{money(l.amount)}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-      </div>
+      <ProductionOrderDetail
+        order={detail}
+        products={products}
+        locations={locations}
+        onClose={() => setDetail(null)}
+        onUpdated={setDetail}
+        onReload={load}
+      />
     );
   }
 
@@ -364,7 +263,7 @@ function ProductionInner() {
         {tab === "recipes" ? (
           <button className="btn btn-primary" onClick={() => void openRecipe()}>{t("mfg.new_recipe")}</button>
         ) : (
-          <button className="btn btn-primary" onClick={() => { setOform({ recipe_id: recipes[0]?.id ?? 0, quantity: "1", location_id: locations[0]?.id ?? 0, order_date: todayIso(), notes: "" }); setOrderModal(true); }}>{t("mfg.new_order")}</button>
+          <button className="btn btn-primary" onClick={() => { setOform({ recipe_id: recipes.find((r) => r.is_active !== 0)?.id ?? 0, quantity: "1", location_id: locations[0]?.id ?? 0, order_date: todayIso(), notes: "" }); setOrderModal(true); }}>{t("mfg.new_order")}</button>
         )}
       </div>
       <p className="muted" style={{ margin: "0 0 12px" }}>{t("mfg.hint")}</p>
@@ -575,7 +474,7 @@ function ProductionInner() {
                 <label className="label">{t("mfg.recipe")} *</label>
                 <select className="input" required value={oform.recipe_id} onChange={(e) => setOform({ ...oform, recipe_id: Number(e.target.value) })}>
                   <option value={0}>—</option>
-                  {recipes.map((r) => (
+                  {recipes.filter((r) => r.is_active !== 0).map((r) => (
                     <option key={r.id} value={r.id}>{r.code ? `${r.code} ` : ""}{r.name}</option>
                   ))}
                 </select>

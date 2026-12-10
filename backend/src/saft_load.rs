@@ -601,7 +601,7 @@ pub async fn load(db: &Db, company_id: i32) -> Result<Snap, ApiError> {
     .await?;
     let prows = db
         .query(
-            "SELECT order_id, product_id, quantity, unit, amount FROM production_order_lines ORDER BY id",
+            "SELECT order_id, product_id, quantity, unit, amount FROM production_order_lines WHERE COALESCE(removed, 0) = 0 ORDER BY id",
         )
         .await
         .map_err(db_err)?;
