@@ -97,16 +97,33 @@ pub(crate) async fn named(db: &Db, id: i32, company: i32) -> Result<Named, ApiEr
 }
 
 /// Поръчката не тръгва, ако готовата продукция или материал нямат правило.
-pub async fn check_production(db: &Db, company: i32, output_id: i32, lines: &[Value]) -> Result<(), ApiError> {
+/// При производство съставка с производствено правило е полуфабрикат (директен
+/// пренос 303→303); при комплектоване всички съставки са директни.
+pub async fn check_production(db: &Db, company: i32, kind: &str, output_id: i32, lines: &[Value]) -> Result<(), ApiError> {
     let rules = load(db, company).await?;
     let out = named(db, output_id, company).await?;
-    match pair(&rules, "production", out.inventory, out.revenue) {
-        Some(r) if r.clearing_account_id > 0 => {}
-        _ => {
+    if kind == "kit_goods" {
+        if pair(&rules, "goods", out.inventory, out.revenue).is_none() {
             return Err(api_err(
                 StatusCode::UNPROCESSABLE_ENTITY,
-                format!("няма правило за продукция за {}", out.name),
-            ))
+                format!("няма правило за стоки за {}", out.name),
+            ));
+        }
+    } else {
+        match pair(&rules, "production", out.inventory, out.revenue) {
+            Some(r) if kind == "production" && r.clearing_account_id <= 0 => {
+                return Err(api_err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("правилото за продукция няма междинна сметка ({})", out.name),
+                ))
+            }
+            Some(_) => {}
+            None => {
+                return Err(api_err(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    format!("няма правило за продукция за {}", out.name),
+                ))
+            }
         }
     }
     for line in lines {
@@ -115,14 +132,28 @@ pub async fn check_production(db: &Db, company: i32, output_id: i32, lines: &[Va
             return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "ред без артикул"));
         }
         let mat = named(db, pid, company).await?;
-        match material_inventory(&rules, mat.inventory) {
-            Some(r) if r.offset_account_id > 0 => {}
-            _ => {
-                return Err(api_err(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    format!("няма правило за материал (разходна сметка) за {}", mat.name),
-                ))
+        let mat_rule = material_inventory(&rules, mat.inventory);
+        let ok = if kind == "production" {
+            match mat_rule {
+                Some(r) if r.offset_account_id > 0 => true,
+                Some(_) => {
+                    return Err(api_err(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        format!("правилото за материал няма разходна сметка ({})", mat.name),
+                    ))
+                }
+                None => pair(&rules, "production", mat.inventory, mat.revenue).is_some(),
             }
+        } else {
+            mat_rule.is_some()
+                || pair(&rules, "goods", mat.inventory, mat.revenue).is_some()
+                || pair(&rules, "production", mat.inventory, mat.revenue).is_some()
+        };
+        if !ok {
+            return Err(api_err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                format!("няма правило за съставка за {}", mat.name),
+            ));
         }
     }
     Ok(())

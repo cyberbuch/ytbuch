@@ -463,6 +463,7 @@ async fn main() {
             "/v1/recipes/{id}",
             get(recipes::show).patch(recipes::update).delete(recipes::delete),
         )
+        .route("/v1/recipes/{id}/copy", post(recipes::copy))
         .route("/v1/production-orders", get(mfg::index).post(mfg::create))
         .route(
             "/v1/production-orders/{id}",

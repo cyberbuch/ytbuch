@@ -131,7 +131,8 @@ CREATE TABLE IF NOT EXISTS recipes (
     output_quantity VARCHAR,
     output_unit VARCHAR,
     notes VARCHAR,
-    is_active INTEGER
+    is_active INTEGER,
+    kind VARCHAR
 );
 CREATE TABLE IF NOT EXISTS recipe_lines (
     id INTEGER PRIMARY KEY,
@@ -154,7 +155,8 @@ CREATE TABLE IF NOT EXISTS production_orders (
     status VARCHAR,
     notes VARCHAR,
     material_cost VARCHAR,
-    journal_entry_id INTEGER
+    journal_entry_id INTEGER,
+    kind VARCHAR
 );
 CREATE TABLE IF NOT EXISTS production_order_lines (
     id INTEGER PRIMARY KEY,

@@ -687,6 +687,24 @@ pub async fn product_delete(
     let sub = auth_sub(&st, &headers)?;
     let company = active_or_one(&st, &sub).await?;
     let p = product_load(&st, id, company).await?;
+    for (table, col) in [
+        ("recipe_lines", "product_id"),
+        ("recipes", "output_product_id"),
+        ("production_order_lines", "product_id"),
+        ("production_orders", "output_product_id"),
+    ] {
+        let used = st
+            .db
+            .query(&format!("SELECT id FROM {table} WHERE {col} = {}", p.id))
+            .await
+            .map_err(db_err)?;
+        if !used.is_empty() {
+            return Err(api_err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "артикулът се използва в рецепта или производство и не може да се изтрие",
+            ));
+        }
+    }
     let _ = st.db.exec(&format!("DELETE FROM product_extra WHERE id = {}", p.id)).await;
     st.db
         .exec(&format!(

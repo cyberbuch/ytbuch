@@ -12,7 +12,9 @@ use crate::invoice_read;
 use crate::pagination::{paginate, PageQuery};
 use crate::{api_err, AppState, ApiError};
 
-const SEL: &str = "SELECT id, code, name, output_product_id, output_quantity, output_unit, notes, is_active, company_id FROM recipes";
+const SEL: &str = "SELECT id, code, name, output_product_id, output_quantity, output_unit, notes, is_active, company_id, kind FROM recipes";
+
+pub const KINDS: &[&str] = &["production", "kit_goods", "kit_production"];
 
 pub async fn index(
     State(st): State<AppState>,
@@ -47,6 +49,7 @@ pub async fn create(
     for line in &lines {
         form::ensure_ref(&st.db, "products", line.product_id, company, "артикулът").await?;
     }
+    validate(&st, company, &fields, &lines, 0).await?;
     let id = invoice_read::nid(&st.db, "recipes").await?;
     invoice_read::exe(&st.db, &insert_sql(id, company, &fields)).await?;
     if let Err(e) = write_lines(&st, id, &lines).await {
@@ -77,19 +80,85 @@ pub async fn update(
             form::ensure_ref(&st.db, "products", line.product_id, company, "артикулът").await?;
         }
     }
+    let check_lines: Vec<InLine> = match &new_lines {
+        Some(lines) => lines.clone(),
+        None => line_rows(&st, id)
+            .await?
+            .iter()
+            .map(|r| InLine {
+                product_id: cell_i32_at(r, 2),
+                quantity: cell_str(r, 3),
+                unit: cell_str(r, 4),
+                wastage: cell_str(r, 5),
+            })
+            .collect(),
+    };
+    validate(&st, company, &fields, &check_lines, id).await?;
     invoice_read::exe(
         &st.db,
         &format!(
-            "UPDATE recipes SET code = {}, name = {}, output_product_id = {}, output_quantity = {}, output_unit = {}, notes = {}, is_active = {} WHERE id = {id}",
-            lit(&fields.code), lit(&fields.name), fields.output_id, lit(&fields.output_qty), lit(&fields.output_unit), lit(&fields.notes), fields.active
+            "UPDATE recipes SET code = {}, name = {}, output_product_id = {}, output_quantity = {}, output_unit = {}, notes = {}, is_active = {}, kind = {} WHERE id = {id}",
+            lit(&fields.code), lit(&fields.name), fields.output_id, lit(&fields.output_qty), lit(&fields.output_unit), lit(&fields.notes), fields.active, lit(&fields.kind)
         ),
     )
     .await?;
     if let Some(lines) = new_lines {
         invoice_read::exe(&st.db, &format!("DELETE FROM recipe_lines WHERE recipe_id = {id}")).await?;
         write_lines(&st, id, &lines).await?;
+    } else if fields.kind != text_of(&cur, "kind") {
+        // смяната на вида изчиства съставките от стария вид
+        invoice_read::exe(&st.db, &format!("DELETE FROM recipe_lines WHERE recipe_id = {id}")).await?;
     }
     Ok(Json(load(&st, id, company).await?))
+}
+
+/// Копие на рецепта като неактивна нова версия — старата се деактивира ръчно.
+pub async fn copy(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<i32>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    let company = company(&st, &headers).await?;
+    let cur = load(&st, id, company).await?;
+    let nid = invoice_read::nid(&st.db, "recipes").await?;
+    let name = format!("{} (копие)", text_of(&cur, "name"));
+    invoice_read::exe(
+        &st.db,
+        &format!(
+            "INSERT INTO recipes (id, company_id, code, name, output_product_id, output_quantity, output_unit, notes, is_active, kind) \
+             VALUES ({nid}, {company}, {}, {}, {}, {}, {}, {}, 0, {})",
+            lit(&text_of(&cur, "code")),
+            lit(&name),
+            cur["output_product_id"].as_i64().unwrap_or(0),
+            lit(&text_of(&cur, "output_quantity")),
+            lit(&text_of(&cur, "output_unit")),
+            lit(&text_of(&cur, "notes")),
+            lit(&text_of(&cur, "kind"))
+        ),
+    )
+    .await?;
+    let lines = line_rows(&st, id).await?;
+    for (i, r) in lines.iter().enumerate() {
+        let lid = invoice_read::nid(&st.db, "recipe_lines").await?;
+        let no = (i + 1) as i32;
+        invoice_read::exe(
+            &st.db,
+            &format!(
+                "INSERT INTO recipe_lines (id, recipe_id, product_id, quantity, unit, wastage_percent, line_no) \
+                 VALUES ({lid}, {nid}, {}, {}, {}, {}, {no})",
+                cell_i32_at(r, 2),
+                lit(&cell_str(r, 3)),
+                lit(&cell_str(r, 4)),
+                lit(&cell_str(r, 5))
+            ),
+        )
+        .await?;
+    }
+    Ok((StatusCode::CREATED, Json(load(&st, nid, company).await?)))
+}
+
+fn text_of(v: &Value, key: &str) -> String {
+    v.get(key).and_then(|x| x.as_str()).unwrap_or("").to_string()
 }
 
 pub async fn delete(
@@ -106,6 +175,7 @@ pub async fn delete(
 pub(crate) struct Recipe {
     pub output_id: i32,
     pub output_qty: String,
+    pub kind: String,
     pub lines: Vec<RecipeLine>,
 }
 
@@ -122,6 +192,7 @@ pub(crate) async fn load_recipe(st: &AppState, id: i32, company: i32) -> Result<
     Ok(Recipe {
         output_id: cell_i32_at(&row, 3),
         output_qty: cell_str(&row, 4),
+        kind: cell_str(&row, 9),
         lines: lines
             .iter()
             .map(|r| RecipeLine {
@@ -142,6 +213,7 @@ struct Fields {
     output_unit: String,
     notes: String,
     active: i32,
+    kind: String,
 }
 
 fn fields_of(obj: &Map<String, Value>, cur: Option<&Value>) -> Result<Fields, ApiError> {
@@ -163,6 +235,11 @@ fn fields_of(obj: &Map<String, Value>, cur: Option<&Value>) -> Result<Fields, Ap
     } else {
         cur.and_then(|c| c.get("is_active")).and_then(|v| v.as_i64()).unwrap_or(1) as i32
     };
+    let kind = pick_str(obj, cur, "kind")?;
+    let kind = if kind.trim().is_empty() { "production".to_string() } else { kind };
+    if !KINDS.contains(&kind.as_str()) {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "видът е production, kit_goods или kit_production"));
+    }
     Ok(Fields {
         code: pick_str(obj, cur, "code")?,
         name,
@@ -171,14 +248,72 @@ fn fields_of(obj: &Map<String, Value>, cur: Option<&Value>) -> Result<Fields, Ap
         output_unit: pick_str(obj, cur, "output_unit")?,
         notes: pick_str(obj, cur, "notes")?,
         active,
+        kind,
     })
 }
 
+#[derive(Clone)]
 struct InLine {
     product_id: i32,
     quantity: String,
     unit: String,
     wastage: String,
+}
+
+/// Видът на рецептата определя кои артикули могат да са изход и съставки:
+/// комплектоване на стоки иска стокови правила (опаковка — материално),
+/// комплектоване на продукция — производствени; производството допуска и
+/// полуфабрикат (продукт с производствено правило). Една активна рецепта на продукт.
+async fn validate(st: &AppState, company: i32, f: &Fields, lines: &[InLine], self_id: i32) -> Result<(), ApiError> {
+    if f.active == 1 {
+        let rows = invoice_read::qry(
+            &st.db,
+            &format!(
+                "SELECT id FROM recipes WHERE company_id = {company} AND output_product_id = {} AND is_active = 1 AND id != {self_id}",
+                f.output_id
+            ),
+        )
+        .await?;
+        if !rows.is_empty() {
+            return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "вече има активна рецепта за този продукт — деактивирайте я преди новата"));
+        }
+    }
+    let rules = crate::stock_rules::load(&st.db, company).await?;
+    let out = crate::stock_rules::named(&st.db, f.output_id, company).await?;
+    let out_ok = if f.kind == "kit_goods" {
+        crate::stock_rules::pair(&rules, "goods", out.inventory, out.revenue).is_some()
+    } else {
+        crate::stock_rules::pair(&rules, "production", out.inventory, out.revenue).is_some()
+    };
+    if !out_ok {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, format!("изходният артикул {} няма правило за вида на рецептата", out.name)));
+    }
+    let mut seen: Vec<i32> = Vec::new();
+    for line in lines {
+        if line.product_id == f.output_id {
+            return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "продуктът не може да е съставка на собствената си рецепта"));
+        }
+        if seen.contains(&line.product_id) {
+            return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "един и същ артикул не може да е на два реда"));
+        }
+        seen.push(line.product_id);
+        let m = crate::stock_rules::named(&st.db, line.product_id, company).await?;
+        let ok = match f.kind.as_str() {
+            "kit_goods" => {
+                crate::stock_rules::material_inventory(&rules, m.inventory).is_some()
+                    || crate::stock_rules::pair(&rules, "goods", m.inventory, m.revenue).is_some()
+            }
+            "kit_production" => crate::stock_rules::pair(&rules, "production", m.inventory, m.revenue).is_some(),
+            _ => {
+                crate::stock_rules::material_inventory(&rules, m.inventory).is_some()
+                    || crate::stock_rules::pair(&rules, "production", m.inventory, m.revenue).is_some()
+            }
+        };
+        if !ok {
+            return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, format!("съставката {} не отговаря на вида на рецептата (липсва правило)", m.name)));
+        }
+    }
+    Ok(())
 }
 
 fn lines_of(obj: &Map<String, Value>, required_key: bool) -> Result<Vec<InLine>, ApiError> {
@@ -221,9 +356,9 @@ fn num_text(raw: &str, as_qty: bool) -> Result<String, ApiError> {
 
 fn insert_sql(id: i32, company: i32, f: &Fields) -> String {
     format!(
-        "INSERT INTO recipes (id, company_id, code, name, output_product_id, output_quantity, output_unit, notes, is_active) \
-         VALUES ({id}, {company}, {}, {}, {}, {}, {}, {}, {})",
-        lit(&f.code), lit(&f.name), f.output_id, lit(&f.output_qty), lit(&f.output_unit), lit(&f.notes), f.active
+        "INSERT INTO recipes (id, company_id, code, name, output_product_id, output_quantity, output_unit, notes, is_active, kind) \
+         VALUES ({id}, {company}, {}, {}, {}, {}, {}, {}, {}, {})",
+        lit(&f.code), lit(&f.name), f.output_id, lit(&f.output_qty), lit(&f.output_unit), lit(&f.notes), f.active, lit(&f.kind)
     )
 }
 
@@ -275,6 +410,7 @@ fn head(row: &crate::db::Row) -> Value {
         "output_unit": cell_str(row, 5),
         "notes": cell_str(row, 6),
         "is_active": cell_i32_at(row, 7),
+        "kind": cell_str(row, 9),
     })
 }
 

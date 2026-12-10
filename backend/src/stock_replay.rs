@@ -77,6 +77,7 @@ pub(crate) struct ProdRow {
     pub(crate) number: String,
     pub(crate) output_id: i32,
     pub(crate) date: String,
+    pub(crate) kind: String,
 }
 
 pub(crate) struct UseRow {
@@ -98,7 +99,7 @@ enum Mv {
     In { product: i32, qty: i128, unit: i128, loc: i32, inv: i32, line: i32, date: String, doc: String },
     Out { product: i32, qty: i128, loc: i32, date: String, doc: String, reason: String, sale: bool, bucket: i32 },
     Move { product: i32, qty: i128, from: i32, to: i32, date: String, doc: String },
-    Make { product: i32, qty: i128, loc: i32, date: String, doc: String, order: i32 },
+    Make { product: i32, qty: i128, loc: i32, date: String, doc: String, order: i32, kind: String },
 }
 
 struct Item {
@@ -123,11 +124,12 @@ pub async fn explain(db: &Db, company: i32, until: &str) -> Result<Out, ApiError
     run(db, company, until, false).await
 }
 
-/// Състоянието на склада точно преди производствените движения на датата:
-/// началото, доставките и трансферите за деня са включени, а продажбите,
-/// ръчните изписвания и другите производства от същия ден — не. Така прегледът
-/// и проверката за недостиг виждат същата наличност и цена като самото производство.
-pub(crate) async fn states_before_production(db: &Db, company: i32, date: &str) -> Result<(HashMap<i32, State>, String), ApiError> {
+/// Състоянието на склада точно преди движенията на тази поръчка на датата:
+/// началото, доставките, трансферите и по-ранните производства от същия ден
+/// са включени; продажбите, ръчните изписвания и по-късните производства — не.
+/// Така прегледът и проверката за недостиг виждат същата наличност и цена
+/// като самото производство (включително полуфабрикат от по-ранна поръчка).
+pub(crate) async fn states_before_production(db: &Db, company: i32, date: &str, order_id: i32) -> Result<(HashMap<i32, State>, String), ApiError> {
     let products = load_products(db, company).await?;
     let (start_month, method) = company_setup(db, company).await?;
     let mut items = Vec::new();
@@ -138,9 +140,15 @@ pub(crate) async fn states_before_production(db: &Db, company: i32, date: &str) 
     load_issues(db, company, &products, &mut items, &mut dates).await?;
     let (year, fy) = fy_start(date, start_month);
     load_opening(db, company, year, &fy, &products, &mut items).await?;
+    let cutoff = order_id as i64 * 1000;
     items.retain(|it| {
-        (it.date.as_str() >= fy.as_str() && it.date.as_str() < date)
-            || (it.date.as_str() == date && it.rank < 3)
+        if it.date.as_str() < fy.as_str() || it.date.as_str() > date {
+            return false;
+        }
+        if it.date.as_str() < date {
+            return true;
+        }
+        it.rank < 3 || (it.rank <= 4 && it.seq < cutoff)
     });
     items.sort_by(|a, b| (&a.date, a.rank, a.seq).cmp(&(&b.date, b.rank, b.seq)));
     let (_, _, _, states, _) = apply(&items, &products, &method);
@@ -265,7 +273,7 @@ fn apply(items: &[Item], products: &HashMap<i32, Meta>, method: &str) -> Replay 
                 push_flow(&mut flows, products, date, doc, "out", "transfer", *product, *from, moved, value);
                 push_flow(&mut flows, products, date, doc, "in", "transfer", *product, *to, moved, value);
             }
-            Mv::Make { product, qty, loc, date, doc, order } => {
+            Mv::Make { product, qty, loc, date, doc, order, .. } => {
                 let total = order_cost.get(order).copied().unwrap_or(0);
                 let unit = if *qty > 0 { dec::div(total, *qty).unwrap_or(0) } else { 0 };
                 receive(states.entry(*product).or_default(), *qty, unit, *loc, date, 0, 0);
@@ -282,12 +290,13 @@ fn books_with(mut books: Books, items: &[Item]) -> Books {
     let mut seen_u = HashSet::new();
     for it in items {
         match &it.mv {
-            Mv::Make { order, product, date, doc, .. } if seen_p.insert(*order) => {
+            Mv::Make { order, product, date, doc, kind, .. } if seen_p.insert(*order) => {
                 books.prods.push(ProdRow {
                     id: *order,
                     number: doc.clone(),
                     output_id: *product,
                     date: date.clone(),
+                    kind: kind.clone(),
                 });
             }
             Mv::Out { bucket, date, doc, reason, .. } if reason == "material" && seen_u.insert(*bucket) => {
@@ -644,7 +653,7 @@ async fn load_production(db: &Db, company: i32, products: &HashMap<i32, Meta>, i
     let orders = invoice_read::qry(
         db,
         &format!(
-            "SELECT id, number, output_product_id, quantity, location_id, order_date FROM production_orders \
+            "SELECT id, number, output_product_id, quantity, location_id, order_date, kind FROM production_orders \
              WHERE company_id = {company} AND status = 'completed' ORDER BY id"
         ),
     )
@@ -678,15 +687,18 @@ async fn load_production(db: &Db, company: i32, products: &HashMap<i32, Meta>, i
             );
         }
         if keep(products, output) && q > 0 {
+            // Същият ранг като изписването, но seq след редовете на поръчката:
+            // движенията на една поръчка са непрекъснати и по-ранна поръчка
+            // от същия ден заприхождава полуфабриката преди следващата да я вложи.
             push_item(
                 items,
                 dates,
                 &date,
-                4,
+                3,
                 id as i64 * 1000 + 999,
-                Mv::Make { product: output, qty: q, loc, date: date.clone(), doc: number.clone(), order: id },
+                Mv::Make { product: output, qty: q, loc, date: date.clone(), doc: number.clone(), order: id, kind: cell_str(r, 6) },
             );
-            meta.push(ProdRow { id, number, output_id: output, date });
+            meta.push(ProdRow { id, number, output_id: output, date, kind: cell_str(r, 6) });
         }
     }
     Ok(meta)

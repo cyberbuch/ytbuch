@@ -432,6 +432,8 @@ pub async fn migrate(db: &Client) -> DbResult<()> {
     ensure_account_is_currency(db).await?;
     ensure_bank_format(db).await?;
     ensure_production_line_norms(db).await?;
+    ensure_recipe_kind(db).await?;
+    ensure_order_kind(db).await?;
     insert_missing(
         db,
         "schema_migrations",
@@ -627,6 +629,92 @@ async fn ensure_production_line_norms(db: &Client) -> DbResult<()> {
                 lit(&cell_str(r, 6)),
                 lit(&cell_str(r, 7)),
                 lit(&quantity),
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Octo няма ALTER: рецептите получават вид (production/kit_goods/kit_production);
+/// заварените рецепти са „производство“.
+async fn ensure_recipe_kind(db: &Client) -> DbResult<()> {
+    if query(db, "SELECT kind FROM recipes WHERE id = 0").await.is_ok() {
+        return Ok(());
+    }
+    let rows = query(
+        db,
+        "SELECT id, company_id, code, name, output_product_id, output_quantity, output_unit, notes, is_active \
+         FROM recipes ORDER BY id",
+    )
+    .await?;
+    exec(db, "DROP TABLE IF EXISTS recipes").await?;
+    exec(
+        db,
+        "CREATE TABLE recipes (id INTEGER PRIMARY KEY, company_id INTEGER, code VARCHAR, name VARCHAR, \
+         output_product_id INTEGER, output_quantity VARCHAR, output_unit VARCHAR, notes VARCHAR, \
+         is_active INTEGER, kind VARCHAR)",
+    )
+    .await?;
+    for r in &rows {
+        exec(
+            db,
+            &format!(
+                "INSERT INTO recipes (id, company_id, code, name, output_product_id, output_quantity, output_unit, notes, is_active, kind) \
+                 VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, 'production')",
+                cell_i32_at(r, 0),
+                cell_i32_at(r, 1),
+                lit(&cell_str(r, 2)),
+                lit(&cell_str(r, 3)),
+                cell_i32_at(r, 4),
+                lit(&cell_str(r, 5)),
+                lit(&cell_str(r, 6)),
+                lit(&cell_str(r, 7)),
+                cell_i32_at(r, 8),
+            ),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Octo няма ALTER: поръчките получават вид, наследен от рецептата при създаване.
+async fn ensure_order_kind(db: &Client) -> DbResult<()> {
+    if query(db, "SELECT kind FROM production_orders WHERE id = 0").await.is_ok() {
+        return Ok(());
+    }
+    let rows = query(
+        db,
+        "SELECT id, company_id, number, recipe_id, output_product_id, quantity, location_id, order_date, status, notes, material_cost, journal_entry_id \
+         FROM production_orders ORDER BY id",
+    )
+    .await?;
+    exec(db, "DROP TABLE IF EXISTS production_orders").await?;
+    exec(
+        db,
+        "CREATE TABLE production_orders (id INTEGER PRIMARY KEY, company_id INTEGER, number VARCHAR, recipe_id INTEGER, \
+         output_product_id INTEGER, quantity VARCHAR, location_id INTEGER, order_date VARCHAR, status VARCHAR, \
+         notes VARCHAR, material_cost VARCHAR, journal_entry_id INTEGER, kind VARCHAR)",
+    )
+    .await?;
+    for r in &rows {
+        exec(
+            db,
+            &format!(
+                "INSERT INTO production_orders (id, company_id, number, recipe_id, output_product_id, quantity, location_id, order_date, status, notes, material_cost, journal_entry_id, kind) \
+                 VALUES ({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, 'production')",
+                cell_i32_at(r, 0),
+                cell_i32_at(r, 1),
+                lit(&cell_str(r, 2)),
+                cell_i32_at(r, 3),
+                cell_i32_at(r, 4),
+                lit(&cell_str(r, 5)),
+                cell_i32_at(r, 6),
+                lit(&cell_str(r, 7)),
+                lit(&cell_str(r, 8)),
+                lit(&cell_str(r, 9)),
+                lit(&cell_str(r, 10)),
+                cell_i32_at(r, 11),
             ),
         )
         .await?;

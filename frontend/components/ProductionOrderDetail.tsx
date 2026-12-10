@@ -18,6 +18,8 @@ export interface Product {
   unit: string;
   is_inventory: number;
   stock_quantity: string;
+  inventory_account_id: number;
+  revenue_account_id: number;
 }
 
 export interface OrderLine {
@@ -44,6 +46,7 @@ export interface Order {
   status: string;
   notes: string;
   material_cost: string;
+  kind: string;
   lines?: OrderLine[];
 }
 
@@ -265,9 +268,12 @@ export function ProductionOrderDetail({ order, products, locations, onClose, onU
 
       <div className="card content" style={{ marginBottom: 18 }}>
         <div className="muted">
-          {t(`mfg.status.${order.status}`)} · {formatBgDate(order.order_date)} ·{" "}
+          {t(`mfg.status.${order.status}`)} · {t(`mfg.kind.${order.kind || "production"}`)} · {formatBgDate(order.order_date)} ·{" "}
           {locations.find((l) => l.id === order.location_id)?.name ?? order.location_id}
         </div>
+        {order.kind && order.kind !== "production" && (
+          <p className="muted" style={{ margin: "6px 0 0" }}>{t("mfg.kit_hint")}</p>
+        )}
         {draft ? (
           <div className="form-grid" style={{ marginTop: 10 }}>
             <div className="field">

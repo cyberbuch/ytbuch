@@ -33,7 +33,16 @@ interface Recipe {
   output_unit: string;
   notes: string;
   is_active: number;
+  kind: string;
   lines?: RecipeLine[];
+}
+
+interface Rule {
+  id: number;
+  kind: string;
+  inventory_account_id: number;
+  offset_account_id: number;
+  clearing_account_id: number;
 }
 
 function money(raw: string | undefined): string {
@@ -53,6 +62,7 @@ function ProductionInner() {
   const [recipes, setRecipes] = useState<Recipe[]>([]);
   const [orders, setOrders] = useState<Order[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
+  const [rules, setRules] = useState<Rule[]>([]);
   const [locations, setLocations] = useState<CompanyLocation[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
@@ -71,6 +81,7 @@ function ProductionInner() {
     output_quantity: "1",
     output_unit: "",
     notes: "",
+    kind: "production",
     lines: [{ product_id: 0, quantity: "1", unit: "", wastage_percent: "0" }] as RecipeLine[],
   });
   const [oform, setOform] = useState({
@@ -85,16 +96,18 @@ function ProductionInner() {
     setLoading(true);
     setError("");
     try {
-      const [r, o, p, loc] = await Promise.all([
+      const [r, o, p, loc, ru] = await Promise.all([
         fetchAll<Recipe>("/v1/recipes"),
         fetchAll<Order>("/v1/production-orders"),
         fetchAll<Product>("/v1/products"),
         fetchCompanyLocations(),
+        fetchAll<Rule>("/v1/stock/rules"),
       ]);
       setRecipes(r);
       setOrders(o);
       setProducts(p);
       setLocations(loc);
+      setRules(ru);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -111,6 +124,39 @@ function ProductionInner() {
     [products]
   );
 
+  const ruleFor = (p: Product, kind: string) =>
+    rules.find((r) => r.kind === kind && r.inventory_account_id === p.inventory_account_id && r.offset_account_id === p.revenue_account_id);
+  const matRule = (p: Product) =>
+    rules.find((r) => r.kind === "material" && r.inventory_account_id === p.inventory_account_id);
+  const outputOptions = (kind: string) =>
+    invProducts.filter((p) => (kind === "kit_goods" ? ruleFor(p, "goods") : ruleFor(p, "production")));
+  const ingredientOptions = (kind: string) =>
+    invProducts.filter((p) =>
+      kind === "kit_goods"
+        ? ruleFor(p, "goods") || matRule(p)
+        : kind === "kit_production"
+        ? ruleFor(p, "production")
+        : matRule(p) || ruleFor(p, "production")
+    );
+
+  const copyRecipe = async (id: number) => {
+    try {
+      await api.post(`/v1/recipes/${id}/copy`);
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const toggleRecipe = async (r: Recipe) => {
+    try {
+      await api.patch(`/v1/recipes/${r.id}`, { is_active: r.is_active ? 0 : 1 });
+      await load();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
   const openRecipe = async (r?: Recipe) => {
     if (r) {
       const full = await api.get<Recipe>(`/v1/recipes/${r.id}`);
@@ -122,6 +168,7 @@ function ProductionInner() {
         output_quantity: full.output_quantity || "1",
         output_unit: full.output_unit ?? "",
         notes: full.notes ?? "",
+        kind: full.kind || "production",
         lines: full.lines?.length
           ? full.lines
           : [{ product_id: 0, quantity: "1", unit: "", wastage_percent: "0" }],
@@ -135,6 +182,7 @@ function ProductionInner() {
         output_quantity: "1",
         output_unit: "",
         notes: "",
+        kind: "production",
         lines: [{ product_id: 0, quantity: "1", unit: "", wastage_percent: "0" }],
       });
     }
@@ -297,8 +345,10 @@ function ProductionInner() {
                   <tr>
                     <th>{t("mfg.code")}</th>
                     <th>{t("mfg.recipe")}</th>
+                    <th>{t("mfg.kind")}</th>
                     <th>{t("mfg.output")}</th>
                     <th className="num">{t("mfg.qty")}</th>
+                    <th>{t("mfg.status_col")}</th>
                     <th>{t("common.actions")}</th>
                   </tr>
                 </thead>
@@ -307,11 +357,19 @@ function ProductionInner() {
                     <tr key={r.id}>
                       <td>{r.code}</td>
                       <td>{r.name}</td>
+                      <td>{t(`mfg.kind.${r.kind || "production"}`)}</td>
                       <td>{pname(products, r.output_product_id)}</td>
                       <td className="num">{money(r.output_quantity)}</td>
+                      <td>{r.is_active ? t("mfg.active") : t("mfg.inactive")}</td>
                       <td>
                         <div className="icon-actions">
                           <IconButton icon="edit" title={t("common.edit")} onClick={() => void openRecipe(r)} />
+                          <IconButton
+                            icon="activate"
+                            title={r.is_active ? t("mfg.deactivate") : t("mfg.activate")}
+                            onClick={() => void toggleRecipe(r)}
+                          />
+                          <button type="button" className="btn btn-sm" onClick={() => void copyRecipe(r.id)}>{t("mfg.copy")}</button>
                           <IconButton icon="delete" title={t("common.delete")} danger onClick={() => void delRecipe(r.id)} />
                         </div>
                       </td>
@@ -393,10 +451,22 @@ function ProductionInner() {
                   <input className="input" required value={rform.name} onChange={(e) => setRform({ ...rform, name: e.target.value })} />
                 </div>
                 <div className="field">
+                  <label className="label">{t("mfg.kind")}</label>
+                  <select
+                    className="input"
+                    value={rform.kind}
+                    onChange={(e) => setRform({ ...rform, kind: e.target.value, output_product_id: 0, lines: [{ product_id: 0, quantity: "1", unit: "", wastage_percent: "0" }] })}
+                  >
+                    <option value="production">{t("mfg.kind.production")}</option>
+                    <option value="kit_goods">{t("mfg.kind.kit_goods")}</option>
+                    <option value="kit_production">{t("mfg.kind.kit_production")}</option>
+                  </select>
+                </div>
+                <div className="field">
                   <label className="label">{t("mfg.output")} *</label>
                   <select className="input" required value={rform.output_product_id} onChange={(e) => setRform({ ...rform, output_product_id: Number(e.target.value) })}>
                     <option value={0}>—</option>
-                    {invProducts.map((p) => (
+                    {outputOptions(rform.kind).map((p) => (
                       <option key={p.id} value={p.id}>{pname(products, p.id)}</option>
                     ))}
                   </select>
@@ -427,7 +497,7 @@ function ProductionInner() {
                           setRform({ ...rform, lines });
                         }}>
                           <option value={0}>—</option>
-                          {invProducts.map((p) => (
+                          {ingredientOptions(rform.kind).map((p) => (
                             <option key={p.id} value={p.id}>{pname(products, p.id)}</option>
                           ))}
                         </select>
@@ -475,7 +545,7 @@ function ProductionInner() {
                 <select className="input" required value={oform.recipe_id} onChange={(e) => setOform({ ...oform, recipe_id: Number(e.target.value) })}>
                   <option value={0}>—</option>
                   {recipes.filter((r) => r.is_active !== 0).map((r) => (
-                    <option key={r.id} value={r.id}>{r.code ? `${r.code} ` : ""}{r.name}</option>
+                    <option key={r.id} value={r.id}>{r.code ? `${r.code} ` : ""}{r.name} · {t(`mfg.kind.${r.kind || "production"}`)}</option>
                   ))}
                 </select>
               </div>

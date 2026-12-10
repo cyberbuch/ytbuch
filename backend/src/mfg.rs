@@ -19,7 +19,7 @@ use crate::stock_replay;
 use crate::stock_rules;
 use crate::{api_err, AppState, ApiError};
 
-const SEL: &str = "SELECT id, number, recipe_id, output_product_id, quantity, location_id, order_date, status, notes, material_cost, journal_entry_id, company_id FROM production_orders";
+const SEL: &str = "SELECT id, number, recipe_id, output_product_id, quantity, location_id, order_date, status, notes, material_cost, journal_entry_id, company_id, kind FROM production_orders";
 
 pub async fn index(
     State(st): State<AppState>,
@@ -94,9 +94,9 @@ pub async fn create(
     invoice_read::exe(
         &st.db,
         &format!(
-            "INSERT INTO production_orders (id, company_id, number, recipe_id, output_product_id, quantity, location_id, order_date, status, notes, material_cost, journal_entry_id) \
-             VALUES ({id}, {company}, {}, {recipe_id}, {}, {}, {location_id}, {}, 'draft', {}, '0.00', 0)",
-            lit(&number), recipe.output_id, lit(&quantity), lit(&order_date), lit(&notes)
+            "INSERT INTO production_orders (id, company_id, number, recipe_id, output_product_id, quantity, location_id, order_date, status, notes, material_cost, journal_entry_id, kind) \
+             VALUES ({id}, {company}, {}, {recipe_id}, {}, {}, {location_id}, {}, 'draft', {}, '0.00', 0, {})",
+            lit(&number), recipe.output_id, lit(&quantity), lit(&order_date), lit(&notes), lit(&recipe.kind)
         ),
     )
     .await?;
@@ -323,7 +323,7 @@ pub async fn preview(
     let location_id = int_of(&cur, "location_id");
     let output_qty = dec::or0(&text(&cur, "quantity"));
     let lines = cur.get("lines").and_then(|v| v.as_array()).cloned().unwrap_or_default();
-    let (states, method) = stock_replay::states_before_production(&st.db, company, &order_date).await?;
+    let (states, method) = stock_replay::states_before_production(&st.db, company, &order_date, id).await?;
     let rules = stock_rules::load(&st.db, company).await?;
     let mut rows = Vec::new();
     let mut costs: Vec<(i32, i128)> = Vec::new();
@@ -359,7 +359,7 @@ pub async fn preview(
             "amount": dec::money(cost),
         }));
     }
-    let (entries, entries_note) = expected_entries(&st, company, &rules, int_of(&cur, "output_product_id"), &costs, total).await?;
+    let (entries, entries_note) = expected_entries(&st, company, &rules, &text(&cur, "kind"), int_of(&cur, "output_product_id"), &costs, total).await?;
     let unit_cost = if output_qty > 0 { dec::text(dec::div(total, output_qty).unwrap_or(0), 6) } else { "0.000000".into() };
     Ok(Json(json!({
         "order_id": id,
@@ -375,9 +375,11 @@ pub async fn preview(
     })))
 }
 
-/// Очакваната контировка огледално на rewrite_production: Дт разходна сметка /
-/// Кт материал, Дт 611 / Кт разходната сметка, Дт продукция / Кт 611.
-async fn expected_entries(st: &AppState, company: i32, rules: &[stock_rules::Rule], output_id: i32, costs: &[(i32, i128)], total: i128) -> Result<(Vec<Value>, String), ApiError> {
+/// Очакваната контировка огледално на rewrite_production. Производство:
+/// Дт разходна сметка / Кт материал, Дт 611 / Кт разходната сметка,
+/// Дт продукция / Кт 611 (само материалите); полуфабрикатът е директен
+/// 303→303. Комплектоване: само директни статии между складовете.
+async fn expected_entries(st: &AppState, company: i32, rules: &[stock_rules::Rule], kind: &str, output_id: i32, costs: &[(i32, i128)], total: i128) -> Result<(Vec<Value>, String), ApiError> {
     let mut entries = Vec::new();
     if output_id <= 0 || total == 0 {
         return Ok((entries, String::new()));
@@ -386,38 +388,57 @@ async fn expected_entries(st: &AppState, company: i32, rules: &[stock_rules::Rul
         Ok(o) => o,
         Err(_) => return Ok((entries, "изходният артикул не е намерен".into())),
     };
-    let Some(rule) = stock_rules::pair(rules, "production", out.inventory, out.revenue) else {
-        return Ok((entries, format!("няма правило за продукция за {}", out.name)));
+    let rule = if kind == "kit_goods" {
+        stock_rules::pair(rules, "goods", out.inventory, out.revenue)
+    } else {
+        stock_rules::pair(rules, "production", out.inventory, out.revenue)
     };
-    if rule.clearing_account_id <= 0 {
+    let Some(rule) = rule else {
+        return Ok((entries, format!("няма правило за изходния артикул {}", out.name)));
+    };
+    if kind == "production" && rule.clearing_account_id <= 0 {
         return Ok((entries, "правилото за продукция няма междинна сметка".into()));
     }
-    let clearing = posting::by_id(&st.db, company, rule.clearing_account_id).await?;
+    let out_inv = posting::by_id(&st.db, company, out.inventory).await?;
+    let clearing = if kind == "production" {
+        Some(posting::by_id(&st.db, company, rule.clearing_account_id).await?)
+    } else {
+        None
+    };
     let mut by_expense: Vec<(posting::Acct, i128)> = Vec::new();
+    let mut mat_total = 0i128;
     for (pid, cost) in costs {
         if *cost == 0 {
             continue;
         }
         let Ok(mat) = stock_rules::named(&st.db, *pid, company).await else { continue };
-        let Some(mat_rule) = stock_rules::material_inventory(rules, mat.inventory) else {
-            return Ok((entries, format!("няма правило за материал за {}", mat.name)));
+        let expense = if kind == "production" {
+            stock_rules::material_inventory(rules, mat.inventory).filter(|r| r.offset_account_id > 0)
+        } else {
+            None
         };
-        if mat_rule.offset_account_id <= 0 {
-            return Ok((entries, format!("правилото за материал няма разходна сметка ({})", mat.name)));
-        }
-        let expense = posting::by_id(&st.db, company, mat_rule.offset_account_id).await?;
-        let inv = posting::by_id(&st.db, company, mat.inventory).await?;
-        entries.push(entry_json(&expense, &inv, *cost));
-        match by_expense.iter_mut().find(|(a, _)| a.id == expense.id) {
-            Some((_, sum)) => *sum = dec::add(*sum, *cost).unwrap_or(*sum),
-            None => by_expense.push((expense, *cost)),
+        if let Some(mr) = expense {
+            let expense = posting::by_id(&st.db, company, mr.offset_account_id).await?;
+            let inv = posting::by_id(&st.db, company, mat.inventory).await?;
+            entries.push(entry_json(&expense, &inv, *cost));
+            mat_total = dec::add(mat_total, *cost).unwrap_or(mat_total);
+            match by_expense.iter_mut().find(|(a, _)| a.id == expense.id) {
+                Some((_, sum)) => *sum = dec::add(*sum, *cost).unwrap_or(*sum),
+                None => by_expense.push((expense, *cost)),
+            }
+        } else {
+            let inv = posting::by_id(&st.db, company, mat.inventory).await?;
+            entries.push(entry_json(&out_inv, &inv, *cost));
         }
     }
-    for (expense, sum) in &by_expense {
-        entries.push(entry_json(&clearing, expense, *sum));
+    if let Some(clearing) = &clearing {
+        for (expense, sum) in &by_expense {
+            entries.push(entry_json(clearing, expense, *sum));
+        }
+        if mat_total != 0 {
+            entries.push(entry_json(&out_inv, clearing, mat_total));
+        }
     }
-    let inv = posting::by_id(&st.db, company, out.inventory).await?;
-    entries.push(entry_json(&inv, &clearing, total));
     Ok((entries, String::new()))
 }
 
@@ -499,8 +520,8 @@ pub async fn confirm(
     if order_date > today {
         return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "датата на производството не може да е бъдеща"));
     }
-    stock_rules::check_production(&st.db, company, output_id, &lines).await?;
-    let (states, method) = stock_replay::states_before_production(&st.db, company, &order_date).await?;
+    stock_rules::check_production(&st.db, company, &text(&cur, "kind"), output_id, &lines).await?;
+    let (states, method) = stock_replay::states_before_production(&st.db, company, &order_date, id).await?;
     for line in &lines {
         let pid = line.get("product_id").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
         let need = dec::or0(&text(line, "quantity"));
@@ -623,6 +644,7 @@ async fn one(st: &AppState, row: &crate::db::Row, with_lines: bool) -> Result<Va
         "notes": cell_str(row, 8),
         "material_cost": cell_str(row, 9),
         "journal_entry_id": cell_i32_at(row, 10),
+        "kind": cell_str(row, 12),
     });
     if with_lines {
         let rows = invoice_read::qry(
