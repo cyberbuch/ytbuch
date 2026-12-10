@@ -937,3 +937,51 @@ async fn margin_requires_art117_protocols_first() {
     assert_eq!(c["created"].as_array().unwrap().len(), 1);
     purge(&f.st).await;
 }
+
+/// Месец само със загуби: протокол не се създава и месецът се приключва.
+#[tokio::test]
+async fn margin_loss_only_month_closes() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let buy = create_invoice(&f, "T-MARG-BUY", "in", "01", "1", "10000.00", "10000.00", "0.00", "10000.00", "2031-06-05").await;
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_extra SET margin_kind = 'purchase_no_doc' WHERE id = {buy}")).await.unwrap();
+    invoice_post::post_one(&f.st, f.company, buy).await.expect("пост покупка");
+    let sell = create_invoice(&f, "T-MARG-SELL", "out", "01", "1", "9500.00", "9500.00", "0.00", "9500.00", "2031-06-20").await;
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_extra SET margin_kind = 'sale' WHERE id = {sell}")).await.unwrap();
+    invoice_post::post_one(&f.st, f.company, sell).await.expect("пост продажба");
+    let Json(c) = crate::vat_margin::create(State(f.st.clone()), f.headers.clone(), Json(json!({"month": "2031-06"}))).await.expect("без протокол");
+    assert!(c["created"].as_array().unwrap().is_empty());
+    assert!(c["protocols"].as_array().unwrap().is_empty());
+    let Json(cl) = crate::periods::close(State(f.st.clone()), f.headers.clone(), Json(json!({"year": 2031, "month": 6}))).await.expect("приключване без протокол");
+    let jun = cl["items"].as_array().unwrap().iter().find(|i| i["month"].as_i64() == Some(6)).expect("юни");
+    assert_eq!(jun["status"].as_str(), Some("closed"));
+    crate::periods::reopen(State(f.st.clone()), f.headers.clone(), Json(json!({"year": 2031, "month": 6}))).await.expect("отваряне");
+    purge(&f.st).await;
+}
+
+/// Износ с положителен марж: протокол без контировъчни редове, но с ред в
+/// дневника за продажбите (колона 21 / клетка 14).
+#[tokio::test]
+async fn margin_export_only_declares_without_posting() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let buy = create_invoice(&f, "T-MARG-BUY", "in", "01", "1", "15000.00", "15000.00", "0.00", "15000.00", "2031-07-06").await;
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_extra SET margin_kind = 'purchase_invoice' WHERE id = {buy}")).await.unwrap();
+    invoice_post::post_one(&f.st, f.company, buy).await.expect("пост покупка");
+    let sell = create_invoice(&f, "T-MARG-SELL", "out", "01", "1", "19000.00", "19000.00", "0.00", "19000.00", "2031-07-21").await;
+    invoice_read::exe(&f.st.db, &format!("UPDATE invoice_extra SET margin_kind = 'sale_export' WHERE id = {sell}")).await.unwrap();
+    invoice_post::post_one(&f.st, f.company, sell).await.expect("пост износ");
+    let Json(c) = crate::vat_margin::create(State(f.st.clone()), f.headers.clone(), Json(json!({"month": "2031-07"}))).await.expect("протокол");
+    assert_eq!(c["created"].as_array().unwrap().len(), 1);
+    let eid = c["protocols"][0]["journal_entry_id"].as_i64().expect("документ") as i32;
+    assert!(eid > 0, "износът иска документ без редове");
+    let lines = invoice_read::qry(&f.st.db, &format!("SELECT id FROM journal_lines WHERE entry_id = {eid}")).await.unwrap();
+    assert!(lines.is_empty(), "няма ДДС за начисляване");
+    let Json(reg) = crate::vat::registers(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::vat::PeriodQ { period: Some("2031-07".into()), kind: None })).await.expect("дневници");
+    assert_eq!(reg["cells"]["01-14"].as_str(), Some("4000.00"));
+    assert_eq!(reg["cells"]["01-11"].as_str(), Some("0.00"));
+    let proto = reg["sales"].as_array().unwrap().iter().find(|l| l["document_type"].as_str() == Some("09")).expect("ред 09");
+    assert_eq!(proto["base_0"].as_str(), Some("4000.00"));
+    assert_eq!(proto["vat_20"].as_str(), Some("0.00"));
+    purge(&f.st).await;
+}

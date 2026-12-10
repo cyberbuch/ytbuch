@@ -461,13 +461,10 @@ pub async fn create(State(st): State<AppState>, headers: HeaderMap, Json(body): 
             }
         }
         let number = next_protocol_number(&st, company).await?;
-        let entry = if sides.is_empty() {
-            0
-        } else {
-            let eid = posting::write_entry(&st.db, company, &end, "margin_protocol", 0, &number, &format!("Протокол чл.90 марж {month}"), 0, "", &month, &sides).await?;
-            invoice_read::exe(&st.db, &format!("UPDATE journal_entries SET vat_type = 'sales' WHERE id = {eid}")).await?;
-            eid
-        };
+        // Износът само с положителен марж няма контировъчни редове, но документът
+        // трябва да съществува, за да влезе редът в дневника за продажбите.
+        let entry = posting::write_entry(&st.db, company, &end, "margin_protocol", 0, &number, &format!("Протокол чл.90 марж {month}"), 0, "", &month, &sides).await?;
+        invoice_read::exe(&st.db, &format!("UPDATE journal_entries SET vat_type = 'sales' WHERE id = {entry}")).await?;
         let data = json!({
             "rows": rows.iter().map(|c| calc_json(c)).collect::<Vec<_>>(),
             "base20": dec::money(base20),
@@ -540,20 +537,29 @@ pub(crate) async fn register_line(db: &Db, company: i32, entry_id: i32) -> Resul
         "number": data["number"].as_str().unwrap_or(""),
     })))
 }
+/// Протокол е нужен само при положителен ДДС/основа за месеца или корекция.
+/// Месец само с нулеви и отрицателни маржове не иска протокол.
+fn protocol_needed(calcs: &[Calc]) -> bool {
+    calcs.iter().any(|c| {
+        (c.in_month && (c.deliveries_vat > 0 || (c.kind == "sale_export" && c.deliveries_base > 0)))
+            || c.corrections_vat != 0
+            || c.corrections_base != 0
+    })
+}
+
 /// Приключването на месеца/ДДС изисква актуален протокол, ако има марж продажби.
 pub(crate) async fn closing_guard(db: &Db, company: i32, month: &str) -> Result<(), ApiError> {
     let (calcs, _, _) = compute(db, company, month).await?;
-    let needed = calcs.iter().any(|c| c.in_month || c.corrections_vat != 0 || c.corrections_base != 0);
-    if !needed {
-        return Ok(());
-    }
     let rows = invoice_read::qry(
         db,
         &format!("SELECT kind, data FROM margin_protocols WHERE company_id = {company} AND month = {} AND status = 'created'", lit(month)),
     )
     .await?;
     if rows.is_empty() {
-        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, format!("има продажби по маржа за {month} без издаден протокол чл.90 ППЗДДС")));
+        if protocol_needed(&calcs) {
+            return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, format!("има продажби по маржа за {month} без издаден протокол чл.90 ППЗДДС")));
+        }
+        return Ok(());
     }
     let mut stored: Vec<Value> = Vec::new();
     for r in &rows {
