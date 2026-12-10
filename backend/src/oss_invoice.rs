@@ -80,7 +80,7 @@ pub(crate) fn from_obj(obj: &Map<String, Value>) -> Mark {
 /// Проверка на OSS маркировката: режимът трябва да е включен, държавата от ЕС,
 /// услугите за Северна Ирландия са забранени. Знакът на известието се поправя
 /// от parse_lines (кредитното винаги е с минус — червено сторно).
-pub(crate) fn check(enabled: bool, direction: &str, m: &Mark, lines: Option<&[crate::invoice_lines::NewLine]>) -> Result<(), ApiError> {
+pub(crate) fn check(enabled: bool, direction: &str, month: &str, m: &Mark, lines: Option<&[crate::invoice_lines::NewLine]>) -> Result<(), ApiError> {
     if !m.is_oss() {
         return Ok(());
     }
@@ -102,6 +102,14 @@ pub(crate) fn check(enabled: bool, direction: &str, m: &Mark, lines: Option<&[cr
     if m.rate_kind != "standard" && m.rate_kind != "reduced" {
         return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "видът ставка е стандартна или намалена"));
     }
+    if !m.quarter.trim().is_empty() {
+        let ok = parse_quarter(&m.quarter)
+            .map(|q| allowed_quarters(month).contains(&q))
+            .unwrap_or(false);
+        if !ok {
+            return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, format!("„{}“ не е допустимо тримесечие за корекция (текущото или до 3 години назад)", m.quarter)));
+        }
+    }
     if let Some(ls) = lines {
         for l in ls {
             let rate = invoice_money::cents(&l.vat_rate).unwrap_or(0);
@@ -111,6 +119,22 @@ pub(crate) fn check(enabled: bool, direction: &str, m: &Mark, lines: Option<&[cr
         }
     }
     Ok(())
+}
+
+/// Допустими тримесечия за корекция: текущото и до 3 години назад.
+pub(crate) fn allowed_quarters(month: &str) -> Vec<(i32, i32)> {
+    let y: i32 = month.get(..4).and_then(|s| s.parse().ok()).unwrap_or(0);
+    let m: i32 = month.get(5..7).and_then(|s| s.parse().ok()).unwrap_or(0);
+    if y < 2000 || !(1..=12).contains(&m) {
+        return Vec::new();
+    }
+    let mut cur = (y, (m - 1) / 3 + 1);
+    let mut out = vec![cur];
+    for _ in 0..12 {
+        cur = if cur.1 == 1 { (cur.0 - 1, 4) } else { (cur.0, cur.1 - 1) };
+        out.push(cur);
+    }
+    out
 }
 
 /// Основата на OSS фактурите за ДДС месеца (известията с обратен знак).
@@ -131,4 +155,16 @@ pub(crate) async fn month_base(db: &Db, company: i32, month: &str) -> Result<i12
         sum += dec::or0(&signed);
     }
     Ok(sum)
+}
+
+/// „2031-Q4“ → (2031, 4).
+fn parse_quarter(raw: &str) -> Option<(i32, i32)> {
+    let t = raw.trim().to_ascii_uppercase();
+    let (y, q) = t.split_once("-Q")?;
+    let year: i32 = y.parse().ok()?;
+    let quarter: i32 = q.parse().ok()?;
+    if !(1..=4).contains(&quarter) {
+        return None;
+    }
+    Some((year, quarter))
 }

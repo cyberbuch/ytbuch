@@ -290,6 +290,42 @@ export default function OssPage() {
   };
 
   const [showEditor, setShowEditor] = useState(false);
+  const [paste, setPaste] = useState("");
+
+  const importPaste = () => {
+    const rows = paste.split(/\r?\n/).map((r) => r.trim()).filter(Boolean);
+    if (rows.length === 0) return;
+    const sep = rows[0].includes("\t") ? "\t" : rows[0].includes(";") ? ";" : ",";
+    const out: Line[] = [];
+    for (const row of rows) {
+      const c = row.split(sep).map((x) => x.trim());
+      if (/сметка|account/i.test(c[0])) continue;
+      const num = (v: string | undefined) => (v ?? "").replace(/\s/g, "").replace(",", ".");
+      const countryRaw = (c[2] ?? "").toUpperCase();
+      const co = countries.find((x) => x.code === countryRaw) ?? countries.find((x) => x.name.toLowerCase() === (c[2] ?? "").toLowerCase());
+      const supply = /услуг|service/i.test(c[3] ?? "") ? "services" : "goods";
+      const rateKind = /намал|reduced/i.test(c[4] ?? "") ? "reduced" : "standard";
+      out.push({
+        account_number: c[0] || "702",
+        country: co?.code ?? countryRaw,
+        supply_kind: supply,
+        rate_kind: rateKind,
+        rate: num(c[5]) || (co ? (rateKind === "reduced" && co.reduced ? co.reduced : co.standard) : ""),
+        gross: num(c[6]),
+        currency: (c[7] || co?.currency || "EUR").toUpperCase(),
+        delivery_date: c[8] ?? "",
+        fx_rate: num(c[9]),
+        quantity: num(c[11]),
+        order_no: c[12] ?? "",
+        description: c[13] ?? "",
+      });
+    }
+    if (out.length > 0) {
+      setLines((prev) => [...prev.filter((l) => l.gross !== ""), ...out]);
+      setPaste("");
+      setPv(null);
+    }
+  };
 
   return (
     <RequireAuth>
@@ -483,6 +519,11 @@ export default function OssPage() {
                   ))}
                 </tbody>
               </table>
+            </div>
+            <div style={{ marginTop: 10 }}>
+              <label className="label">{t("oss.paste_label")}</label>
+              <textarea className="textarea" rows={3} value={paste} placeholder={t("oss.paste_hint")} disabled={editing?.status === "created"} onChange={(e) => setPaste(e.target.value)} />
+              <button type="button" className="btn btn-sm" style={{ marginTop: 6 }} disabled={!paste.trim() || editing?.status === "created"} onClick={importPaste}>{t("oss.paste_import")}</button>
             </div>
             <div style={{ display: "flex", gap: 8, flexWrap: "wrap", marginTop: 10 }}>
               <button type="button" className="btn btn-sm" disabled={editing?.status === "created"} onClick={() => { setLines((prev) => [...prev, emptyLine()]); setPv(null); }}>{t("oss.add_line")}</button>

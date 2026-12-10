@@ -71,6 +71,7 @@ export function InvoiceForm({ mode, invoiceId }: Props) {
   const [ossSupply, setOssSupply] = useState("goods");
   const [ossRateKind, setOssRateKind] = useState("standard");
   const [ossQuarter, setOssQuarter] = useState("");
+  const [ossQuarters, setOssQuarters] = useState<{ label: string }[]>([]);
   const [ossEnabled, setOssEnabled] = useState(false);
   const [ossCountries, setOssCountries] = useState<{ code: string; name: string; currency: string; standard: string; reduced: string; goods_only: boolean }[]>([]);
   const [customsStatistical, setCustomsStatistical] = useState("");
@@ -177,6 +178,25 @@ export function InvoiceForm({ mode, invoiceId }: Props) {
       cancelled = true;
     };
   }, []);
+
+  useEffect(() => {
+    if (!ossCountry || !issueDate) {
+      setOssQuarters([]);
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      try {
+        const r = await api.get<{ items: { label: string }[] }>(`/v1/oss/quarters?month=${issueDate.slice(0, 7)}`);
+        if (!cancelled) setOssQuarters(r.items);
+      } catch {
+        if (!cancelled) setOssQuarters([]);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [ossCountry, issueDate]);
 
   useEffect(() => {
     if (!docTypesFor(direction).includes(documentType)) {
@@ -578,7 +598,12 @@ export function InvoiceForm({ mode, invoiceId }: Props) {
                   </div>
                   <div className="field">
                     <label className="label">{t("invoices.oss_quarter")}</label>
-                    <input className="input" placeholder="2026-Q3" value={ossQuarter} onChange={(e) => setOssQuarter(e.target.value)} />
+                    <select className="select" value={ossQuarter} onChange={(e) => setOssQuarter(e.target.value)}>
+                      <option value="">{t("invoices.oss_quarter_current")}</option>
+                      {ossQuarters.map((q) => (
+                        <option key={q.label} value={q.label}>{q.label}</option>
+                      ))}
+                    </select>
                   </div>
                 </>
               )}

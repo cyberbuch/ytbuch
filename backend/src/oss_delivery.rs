@@ -45,6 +45,7 @@ struct Delivery {
     rate_kind: String,
     rate: String,
     currency: String,
+    fx: i128,
     base_fx: i128,
     vat_fx: i128,
     base_eur: i128,
@@ -124,6 +125,7 @@ async fn deliveries(db: &Db, company: i32, from: &str, to: &str) -> Result<Vec<D
                 rate_kind: cell_str(l, 2),
                 rate: cell_str(l, 3),
                 currency: cell_str(l, 4),
+                fx: dec::or0(&cell_str(l, 5)),
                 base_fx: dec::or0(&cell_str(l, 6)),
                 vat_fx: dec::or0(&cell_str(l, 7)),
                 base_eur: dec::or0(&cell_str(l, 8)),
@@ -139,7 +141,7 @@ async fn deliveries(db: &Db, company: i32, from: &str, to: &str) -> Result<Vec<D
     let invoices = invoice_read::qry(
         db,
         &format!(
-            "SELECT i.id, i.number, i.issue_date, i.document_type, i.currency, e.accounting_month, o.country, o.supply_kind, o.rate_kind, o.quarter \
+            "SELECT i.id, i.number, i.issue_date, i.document_type, i.currency, e.accounting_month, o.country, o.supply_kind, o.rate_kind, o.quarter, e.currency_rate \
              FROM invoices i, invoice_oss o, invoice_extra e WHERE i.id = o.id AND i.id = e.id AND i.company_id = {company} \
              AND i.status = 'posted' AND i.direction = 'out' AND e.accounting_month >= {} AND e.accounting_month <= {} ORDER BY i.id",
             lit(&from[..7]), lit(&to[..7])
@@ -157,6 +159,10 @@ async fn deliveries(db: &Db, company: i32, from: &str, to: &str) -> Result<Vec<D
             &format!("SELECT net_amount, vat_amount, vat_rate, quantity, description FROM invoice_lines WHERE invoice_id = {id} ORDER BY id"),
         )
         .await?;
+        let fx = {
+            let r = dec::or0(&cell_str(r, 10));
+            if r > 0 { r } else { dec::or0("1") }
+        };
         for l in &lines {
             let base = dec::or0(&invoice_money::amount_for_doc(&dtype, &cell_str(l, 0)));
             let vat = dec::or0(&invoice_money::amount_for_doc(&dtype, &cell_str(l, 1)));
@@ -170,10 +176,11 @@ async fn deliveries(db: &Db, company: i32, from: &str, to: &str) -> Result<Vec<D
                 rate_kind: cell_str(r, 8),
                 rate: cell_str(l, 2),
                 currency: cell_str(r, 4),
+                fx,
                 base_fx: base,
                 vat_fx: vat,
-                base_eur: base,
-                vat_eur: vat,
+                base_eur: dec::or0(&dec::money(dec::mul(base, fx).unwrap_or(0))),
+                vat_eur: dec::or0(&dec::money(dec::mul(vat, fx).unwrap_or(0))),
                 quantity: cell_str(l, 3),
                 order_no: String::new(),
                 description: cell_str(l, 4),
@@ -254,11 +261,18 @@ fn aggregate(items: &[Delivery], group: &str) -> Vec<Value> {
                     r[k] = json!(dec::money(cur + v));
                 }
                 r["count"] = json!(r["count"].as_i64().unwrap_or(0) + 1);
+                let mut rates = r["rates"].as_array().cloned().unwrap_or_default();
+                let fx = json!(dec::text(d.fx, 6));
+                if !rates.contains(&fx) {
+                    rates.push(fx);
+                }
+                r["rates"] = json!(rates);
             }
             None => rows.push(json!({
                 "key": key,
                 "label": group_label(&key, group),
                 "currency": d.currency,
+                "rates": [dec::text(d.fx, 6)],
                 "count": 1,
                 "base_fx": dec::money(d.base_fx),
                 "vat_fx": dec::money(d.vat_fx),
@@ -276,6 +290,7 @@ fn aggregate(items: &[Delivery], group: &str) -> Vec<Value> {
         r["gross_eur"] = json!(dec::money(be + ve));
         let gross_fx = bf + vf;
         r["fx_rate"] = json!(if gross_fx == 0 { "1.000000".to_string() } else { dec::text(dec::div(be + ve, gross_fx).unwrap_or(0), 6) });
+        r["rate_note"] = json!(if r["rates"].as_array().map(|a| a.len() > 1).unwrap_or(false) { "различни (по дати)" } else { "" });
     }
     rows
 }
@@ -521,6 +536,11 @@ pub(crate) async fn sheet(st: &AppState, company: i32, f: &Filters) -> Result<Bu
             r["gross_eur"].as_str().unwrap_or("").to_string(),
         ]);
     }
+    let truncated = rows.len() > 1000;
+    if truncated {
+        grid.truncate(1001);
+        grid.push(vec!["над 1000 реда — използвайте Excel".into()]);
+    }
     grid.push(vec![
         "Общо (EUR)".into(), String::new(), String::new(), String::new(), String::new(), String::new(),
         totals["base_eur"].as_str().unwrap_or("0.00").to_string(),
@@ -540,6 +560,7 @@ pub(crate) async fn sheet(st: &AppState, company: i32, f: &Filters) -> Result<Bu
         "vat_by_country": by_country,
         "account_movement": movement,
         "warnings": warns,
+        "truncated": truncated,
         "note": "Сумите в EUR са както са осчетоводени — по курса за датата на доставката. Справката-декларация превалутира по курса за последния ден на тримесечието.",
     });
     Ok(Built { body, slug: "oss-dostavki".into(), grid })

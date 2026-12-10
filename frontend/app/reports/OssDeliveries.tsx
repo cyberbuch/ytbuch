@@ -15,6 +15,7 @@ interface Row {
   vat_fx: string;
   gross_fx: string;
   fx_rate: string;
+  rate_note: string;
   base_eur: string;
   vat_eur: string;
   gross_eur: string;
@@ -39,6 +40,7 @@ interface Data {
   vat_by_country: { quarter: string; country: string; country_name: string; charged: string; reduced: string; net: string; declared: string; difference: string; note: string }[];
   account_movement: { opening: string; oss_net: string; other_debit: string; other_credit: string; closing: string };
   warnings: string[];
+  truncated: boolean;
   note: string;
 }
 
@@ -122,6 +124,7 @@ export function OssDeliveries({ from, to }: { from: string; to: string }) {
           <option value="without">{t("oss.corr_without")}</option>
           <option value="only">{t("oss.corr_only")}</option>
         </select>
+        <button type="button" className="btn btn-sm" onClick={() => window.print()}>{t("reports.print")}</button>
         <button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void exportAs("xlsx")}>XLSX</button>
         <button type="button" className="btn btn-sm" disabled={!!busy} onClick={() => void exportAs("pdf")}>PDF</button>
       </div>
@@ -174,7 +177,7 @@ export function OssDeliveries({ from, to }: { from: string; to: string }) {
                     <td className="num">{r.base_fx}</td>
                     <td className="num">{r.vat_fx}</td>
                     <td className="num">{r.gross_fx}</td>
-                    <td className="num">{r.fx_rate}</td>
+                    <td className="num">{r.fx_rate}{r.rate_note ? <div className="muted" style={{ fontSize: 11 }}>{r.rate_note}</div> : null}</td>
                     <td className="num">{r.base_eur}</td>
                     <td className="num">{r.vat_eur}</td>
                     <td className="num">{r.gross_eur}</td>
@@ -190,6 +193,7 @@ export function OssDeliveries({ from, to }: { from: string; to: string }) {
             </table>
           </div>
           <p className="muted" style={{ fontSize: 12 }}>{data.note}</p>
+          {data.truncated && <p className="error-text">{t("oss.truncated")}</p>}
 
           <h3 className="section-title" style={{ marginTop: 16 }}>{t("oss.quarters_title")}</h3>
           <table className="table">

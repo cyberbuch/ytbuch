@@ -1416,3 +1416,78 @@ async fn oss_deliveries_report() {
     oss_restore(&f, &original).await;
     purge(&f.st).await;
 }
+
+/// Допустими тримесечия за корекция, курсова бележка и конвертиране на OSS
+/// фактура в чужда валута.
+#[tokio::test]
+async fn oss_quarters_rates_and_fx() {
+    let _lock = LOCK.lock().await;
+    let Some(f) = fixture().await else { return };
+    let original = oss_reset(&f).await;
+    oss_on(&f).await;
+    let Json(qs) = crate::oss::quarters(State(f.st.clone()), f.headers.clone(), axum::extract::Query(crate::oss::MonthQ { month: Some("2031-11".into()) })).await.expect("тримесечия");
+    let items = qs["items"].as_array().unwrap();
+    assert_eq!(items.len(), 13, "текущото + 3 години назад");
+    assert_eq!(items[0]["label"].as_str(), Some("2031-Q4"));
+    assert_eq!(items[12]["label"].as_str(), Some("2028-Q4"));
+    // първоначална фактура, към която са известията
+    let (_, Json(sv)) = invoices::create(State(f.st.clone()), f.headers.clone(), Json(json!({
+        "direction": "out", "document_type": "01", "number": "T-OSS-SELL",
+        "issue_date": "2031-10-05", "due_date": "2031-10-05", "accounting_month": "2031-10",
+        "counterpart_id": f.counterpart, "oss_country": "DE",
+        "lines": [{"product_id": f.product, "quantity": "1", "unit_price": "100.00", "vat_rate": "19", "net_amount": "100.00", "vat_amount": "19.00", "total_amount": "119.00"}],
+    }))).await.expect("фактура");
+    let sid = sv["id"].as_i64().expect("id") as i32;
+    invoice_post::post_one(&f.st, f.company, sid).await.expect("пост");
+    // корекция извън допустимите тримесечия се отказва
+    let base = json!({
+        "direction": "out", "document_type": "03", "number": "T-OSS-CN",
+        "issue_date": "2031-11-10", "due_date": "2031-11-10", "accounting_month": "2031-11",
+        "counterpart_id": f.counterpart, "oss_country": "DE", "original_invoice_id": sid,
+        "lines": [{"product_id": f.product, "quantity": "0", "unit_price": "10.00", "vat_rate": "19", "net_amount": "-10.00", "vat_amount": "-1.90", "total_amount": "-11.90"}],
+    });
+    let mut bad = base.clone();
+    bad["oss_quarter"] = json!("2020-Q1");
+    let err = invoices::create(State(f.st.clone()), f.headers.clone(), Json(bad)).await.expect_err("старо тримесечие");
+    assert_eq!(err.0, axum::http::StatusCode::UNPROCESSABLE_ENTITY);
+    let mut ok = base.clone();
+    ok["oss_quarter"] = json!("2031-Q3");
+    let (code, Json(cv)) = invoices::create(State(f.st.clone()), f.headers.clone(), Json(ok)).await.expect("корекция");
+    assert_eq!(code, axum::http::StatusCode::CREATED);
+    let cid = cv["id"].as_i64().expect("id") as i32;
+    invoice_post::post_one(&f.st, f.company, cid).await.expect("пост");
+    // два курса за една държава/валута → бележка „различни (по дати)“
+    let rid = invoice_read::nid(&f.st.db, "exchange_rates").await.unwrap();
+    invoice_read::exe(&f.st.db, &format!("INSERT INTO exchange_rates (id, currency_code, rate, rate_date, created_at) VALUES ({rid}, 'PLN', '4.255319', '2031-10-01', '')")).await.unwrap();
+    for (date, fx) in [("2031-10-15", "0.235"), ("2031-10-20", "0.24")] {
+        let (_, Json(rep)) = crate::oss_reports::create(State(f.st.clone()), f.headers.clone(), Json(json!({
+            "report_date": date,
+            "lines": [{"country": "PL", "gross": "246.00", "rate": "23", "currency": "PLN", "fx_rate": fx}],
+        }))).await.expect("чернова");
+        let oid = rep["id"].as_i64().expect("id") as i32;
+        crate::oss_reports::confirm(State(f.st.clone()), f.headers.clone(), axum::extract::Path(oid)).await.expect("отчет");
+    }
+    // OSS фактура в PLN се конвертира по курса на фактурата
+    let (_, Json(pv)) = invoices::create(State(f.st.clone()), f.headers.clone(), Json(json!({
+        "direction": "out", "document_type": "01", "number": "T-OSS-AT",
+        "issue_date": "2031-10-25", "due_date": "2031-10-25", "accounting_month": "2031-10",
+        "counterpart_id": f.counterpart, "currency": "PLN", "currency_rate": "0.235",
+        "oss_country": "PL",
+        "lines": [{"product_id": f.product, "quantity": "1", "unit_price": "200.00", "vat_rate": "23", "net_amount": "200.00", "vat_amount": "46.00", "total_amount": "246.00"}],
+    }))).await.expect("PLN фактура");
+    let pid = pv["id"].as_i64().expect("id") as i32;
+    invoice_post::post_one(&f.st, f.company, pid).await.expect("пост");
+    let filters = crate::oss_delivery::Filters { from: Some("2031-10-01".into()), to: Some("2031-12-31".into()), ..Default::default() };
+    let built = crate::oss_delivery::sheet(&f.st, f.company, &filters).await.expect("справка");
+    let pl = built.body["rows"].as_array().unwrap().iter().find(|r| r["label"].as_str().unwrap_or("").starts_with("PL")).expect("PL ред");
+    assert_eq!(pl["rate_note"].as_str(), Some("различни (по дати)"), "{pl}");
+    assert_eq!(pl["base_eur"].as_str(), Some("142.00"), "200×0.235 + 200×0.24 + 200×0.235 = {pl}");
+    for iid in [pid, cid, sid] {
+        let _ = invoice_post::unpost_one(&f.st, f.company, iid).await;
+        let _ = invoice_read::exe(&f.st.db, &format!("DELETE FROM invoice_oss WHERE id = {iid}")).await;
+        let _ = invoice_read::wipe_invoice(&f.st.db, iid).await;
+    }
+    let _ = invoice_read::exe(&f.st.db, &format!("DELETE FROM exchange_rates WHERE id = {rid}")).await;
+    oss_restore(&f, &original).await;
+    purge(&f.st).await;
+}

@@ -395,6 +395,7 @@ async fn main() {
         .route("/v1/vat/margin/print", get(vat_margin::print))
         .route("/v1/oss/status", get(oss::status))
         .route("/v1/oss/countries", get(oss_reports::countries))
+        .route("/v1/oss/quarters", get(oss::quarters))
         .route("/v1/oss/declarations", get(oss_decl::index).post(oss_decl::create).delete(oss_decl::remove))
         .route("/v1/oss/deliveries", get(oss_delivery::index))
         .route("/v1/oss/returns", get(oss_return::index).post(oss_return::prepare).delete(oss_return::remove))

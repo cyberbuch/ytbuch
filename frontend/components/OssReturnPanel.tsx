@@ -39,6 +39,7 @@ interface Status {
   stale: boolean;
   submitted: boolean;
   deadline: string;
+  reminder: string;
 }
 
 function currentQuarter(): { year: number; quarter: number } {
@@ -135,6 +136,7 @@ export function OssReturnPanel() {
         <span className={`badge ${st?.submitted ? "badge-success" : st?.stale ? "badge-danger" : st?.saved ? "badge-success" : "badge-warning"}`}>{stateLabel}</span>
         {st && <span className="muted">{t("oss.deadline")}: {st.deadline}</span>}
       </div>
+      {st?.reminder && <div className="card content" style={{ marginBottom: 10, borderColor: "var(--warning, #b8860b)" }}>{st.reminder}</div>}
       {error && <div className="error-text">{error}</div>}
       {st && !st.enabled && <div className="error-text">{t("oss.disabled")}</div>}
       {st && st.enabled && (

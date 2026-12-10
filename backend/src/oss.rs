@@ -3,7 +3,7 @@
 //! режим“ и контрагент „Население“. Чуждото ДДС не участва в българското
 //! месечна приключване на ДДС.
 
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::HeaderMap;
 use axum::Json;
 use serde_json::{json, Value};
@@ -96,4 +96,19 @@ pub async fn status(State(st): State<AppState>, headers: HeaderMap) -> Result<Js
         "document_type": "81",
         "missing": missing,
     })))
+}
+#[derive(serde::Deserialize, Default)]
+pub struct MonthQ {
+    pub month: Option<String>,
+}
+
+/// Допустими тримесечия за корекция на OSS известие (текущото + 3 години назад).
+pub async fn quarters(State(st): State<AppState>, headers: HeaderMap, Query(q): Query<MonthQ>) -> Result<Json<Value>, ApiError> {
+    active_or_one(&st, &auth_sub(&st, &headers)?).await?;
+    let month = q.month.unwrap_or_default();
+    let items: Vec<Value> = crate::oss_invoice::allowed_quarters(&month)
+        .iter()
+        .map(|(y, q)| json!({"label": format!("{y}-Q{q}"), "year": y, "quarter": q}))
+        .collect();
+    Ok(Json(json!({ "items": items })))
 }

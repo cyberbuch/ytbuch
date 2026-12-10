@@ -297,6 +297,14 @@ pub(crate) async fn status(db: &Db, company: i32, year: i32, quarter: i32) -> Re
         None => false,
     };
     let submitted = saved.as_ref().map(|s| s["status"].as_str() == Some("submitted")).unwrap_or(false);
+    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let (ty, tq) = quarter_of(&today[..7]);
+    let next = if quarter == 4 { (year + 1, 1) } else { (year, quarter + 1) };
+    let reminder = if (ty, tq) == next && !submitted {
+        format!("Подайте OSS справката за {year}-Q{quarter} до {}", deadline(year, quarter))
+    } else {
+        String::new()
+    };
     Ok(json!({
         "year": year,
         "quarter": quarter,
@@ -307,6 +315,7 @@ pub(crate) async fn status(db: &Db, company: i32, year: i32, quarter: i32) -> Re
         "stale": stale,
         "submitted": submitted,
         "deadline": deadline(year, quarter),
+        "reminder": reminder,
     }))
 }
 
