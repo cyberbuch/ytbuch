@@ -123,6 +123,11 @@ pub fn issue_mfa(secret: &str, sub: &str, ver: i64) -> Result<String, ApiError> 
 fn decode_claims(secret: &str, token: &str) -> Result<Claims, ApiError> {
     let mut validation = Validation::new(jsonwebtoken::Algorithm::HS256);
     validation.set_issuer(&["ytbuch"]);
+    // Изрично изискваме exp: невалиден тип на claim да не минава като липсващ
+    // (type confusion, RUSTSEC за jsonwebtoken < 10.3).
+    validation.validate_exp = true;
+    validation.validate_nbf = false;
+    validation.required_spec_claims = ["exp".to_string()].into_iter().collect();
     let data = decode::<Claims>(
         token,
         &DecodingKey::from_secret(secret.as_bytes()),
@@ -223,5 +228,26 @@ mod tests {
             check_password(&legacy, "a@b.c", "друга"),
             PasswordCheck::Fail
         ));
+    }
+}
+
+#[cfg(test)]
+mod jwt_tests {
+    use super::*;
+
+    /// Type confusion (jsonwebtoken < 10.3): exp като низ или липсващ exp
+    /// не трябва да минава като валиден токен.
+    #[test]
+    fn malformed_or_missing_exp_is_rejected() {
+        let secret = "test-secret-key";
+        let key = EncodingKey::from_secret(secret.as_bytes());
+        let string_exp = serde_json::json!({"sub": "x", "iat": 1, "exp": "99999999999", "iss": "ytbuch"});
+        let token = encode(&Header::default(), &string_exp, &key).expect("encode");
+        assert!(decode_claims(secret, &token).is_err(), "exp като низ трябва да се отказва");
+        let no_exp = serde_json::json!({"sub": "x", "iat": 1, "iss": "ytbuch"});
+        let token2 = encode(&Header::default(), &no_exp, &key).expect("encode");
+        assert!(decode_claims(secret, &token2).is_err(), "липсващ exp трябва да се отказва");
+        let ok = issue(secret, "x", 0).expect("issue");
+        assert!(decode_claims(secret, &ok).is_ok(), "валидният токен минава");
     }
 }
