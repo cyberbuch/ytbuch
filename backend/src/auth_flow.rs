@@ -1,4 +1,5 @@
-//! Публична регистрация и забравена парола. Фирмата се създава веднага, без потвърждение по имейл.
+//! Публична регистрация с потвърждение на имейл и забравена парола.
+//! Фирмата чака в `user_signup` до потвърждение (вж. `signup.rs`).
 
 use std::collections::HashMap;
 use std::io::Read;
@@ -10,7 +11,6 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 use crate::auth;
-use crate::companies;
 use crate::db::{self, cell_i32_at, lit, Db};
 use crate::form::db_err;
 use crate::identity;
@@ -59,6 +59,13 @@ pub async fn register(
     if eik.is_empty() {
         return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "ЕИК е задължителен"));
     }
+    // Без настроена поща регистрацията създава акаунт, до който никой няма достъп.
+    if !mail_ready(&map) {
+        return Err(api_err(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Имейлът не е настроен. Свържете се с администратора.",
+        ));
+    }
     if identity::email_taken(&st.db, &email, 0).await? {
         // Еднакъв отговор при зает имейл — да не се познава кои имейли имат
         // акаунти. Известие получава само собственикът на имейла.
@@ -66,36 +73,66 @@ pub async fn register(
         notify_taken_email(&st.db, &email).await;
         return Ok(register_answer());
     }
-    let cid = companies::create_for_register(
-        &st.db,
-        &company_name,
-        &eik,
-        &trimmed(&body, "company_vat_number"),
-        &trimmed(&body, "company_address"),
-        &trimmed(&body, "company_city"),
-        &email,
-    )
-    .await?;
-    let uid = match insert_admin(&st.db, &email, &name, &password).await {
-        Ok(id) => id,
-        Err(e) => {
-            drop_company(&st.db, cid).await;
-            return Err(e);
-        }
-    };
-    let key = companies::active_key(&email);
-    if let Err(e) = settings::upsert(&st.db, &key, &cid.to_string()).await {
+    // Фирмата се създава чак при потвърждение — дотогава чака в user_signup.
+    let uid = insert_admin(&st.db, &email, &name, &password).await?;
+    let pending = json!({
+        "name": company_name,
+        "eik": eik,
+        "vat_number": trimmed(&body, "company_vat_number"),
+        "address": trimmed(&body, "company_address"),
+        "city": trimmed(&body, "company_city"),
+        "email": email,
+    });
+    if let Err(e) = crate::signup::save_pending(&st.db, uid, &pending).await {
         drop_user(&st.db, uid).await;
-        drop_company(&st.db, cid).await;
         return Err(e);
     }
-    let admin_role = crate::members::role_id_by_name(&st.db, crate::members::ROLE_ADMIN).await?;
-    if let Err(e) = crate::members::grant(&st.db, uid, cid, admin_role).await {
-        drop_user(&st.db, uid).await;
-        drop_company(&st.db, cid).await;
-        return Err(e);
-    }
+    crate::signup::send_confirmation(&st.db, &map, &email, uid).await;
     Ok(register_answer())
+}
+
+/// Потвърждение на имейла по токен от писмото. Създава и чакащата фирма.
+pub async fn confirm_email(
+    State(st): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if !body.is_object() {
+        return Err(api_err(StatusCode::BAD_REQUEST, "очаква се обект"));
+    }
+    let token = trimmed(&body, "token");
+    if token.is_empty() {
+        return Err(api_err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Невалиден или липсващ токен",
+        ));
+    }
+    crate::signup::confirm(&st.db, &token).await?;
+    Ok(Json(json!({ "ok": 1, "message": crate::signup::CONFIRMED_MSG })))
+}
+
+/// Нов линк за потвърждение. Отговорът е един и същ, за да не се издава
+/// дали имейлът съществува.
+pub async fn resend_confirmation(
+    State(st): State<AppState>,
+    Json(body): Json<Value>,
+) -> Result<Json<Value>, ApiError> {
+    if !body.is_object() {
+        return Err(api_err(StatusCode::BAD_REQUEST, "очаква се обект"));
+    }
+    let email = trimmed(&body, "email");
+    if email.is_empty() {
+        return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, "Email е задължителен"));
+    }
+    let answer = Json(json!({ "ok": 1, "message": crate::signup::RESEND_MSG }));
+    let map = settings::load(&st.db).await.unwrap_or_default();
+    let Some(user) = identity::by_email(&st.db, &email).await? else {
+        return Ok(answer);
+    };
+    if crate::signup::is_confirmed(&st.db, user.id).await? {
+        return Ok(answer);
+    }
+    crate::signup::send_confirmation(&st.db, &map, &email, user.id).await;
+    Ok(answer)
 }
 
 fn register_answer() -> (StatusCode, Json<Value>) {
@@ -106,7 +143,7 @@ fn register_answer() -> (StatusCode, Json<Value>) {
 fn register_answer_json() -> Value {
     json!({
         "ok": 1,
-        "message": "Регистрацията е приета. Ако email-ът е свободен, вече можете да влезете.",
+        "message": "Регистрацията е приета. Ако email-ът е свободен, ще получите линк за потвърждение.",
     })
 }
 
@@ -209,6 +246,10 @@ pub async fn reset_password(
         return Err(api_err(StatusCode::UNPROCESSABLE_ENTITY, BAD_TOKEN));
     };
     identity::set_password(&st.db, user.id, &user.email, &password).await?;
+    // Достъпът до пощата е доказан — отключваме и загубено потвърждение.
+    if !crate::signup::is_confirmed(&st.db, user.id).await? {
+        crate::signup::mark_confirmed(&st.db, user.id).await?;
+    }
     Ok(Json(json!({
         "ok": 1,
         "message": "Паролата е променена. Можете да влезете."
@@ -257,7 +298,7 @@ fn confirmation(body: &Value, password: &str) -> String {
     }
 }
 
-fn token_hash(raw_token: &str) -> String {
+pub(crate) fn token_hash(raw_token: &str) -> String {
     hex::encode(Sha256::digest(raw_token.as_bytes()))
 }
 
@@ -269,7 +310,7 @@ fn now_unix() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-fn raw_token() -> Result<String, ApiError> {
+pub(crate) fn raw_token() -> Result<String, ApiError> {
     let mut buf = [0u8; 16];
     let mut file = std::fs::File::open("/dev/urandom")
         .map_err(|e| api_err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
@@ -283,7 +324,7 @@ fn reset_link(app_url: &str, token: &str) -> String {
     format!("{base}/reset-password?token={token}")
 }
 
-fn mail_ready(map: &HashMap<String, String>) -> bool {
+pub(crate) fn mail_ready(map: &HashMap<String, String>) -> bool {
     let url = map.get("app.url").map(|s| s.trim()).unwrap_or("");
     if url.is_empty() {
         return false;
@@ -341,13 +382,6 @@ async fn drop_user(db: &Db, id: i32) {
     let _ = db.exec(&format!("DELETE FROM user_login WHERE id = {id}")).await;
     let _ = db.exec(&format!("DELETE FROM user_session WHERE id = {id}")).await;
     let _ = db.exec(&format!("DELETE FROM users WHERE id = {id}")).await;
-}
-
-async fn drop_company(db: &Db, id: i32) {
-    if id <= 1 {
-        return;
-    }
-    let _ = db.exec(&format!("DELETE FROM companies WHERE id = {id}")).await;
 }
 
 #[cfg(test)]

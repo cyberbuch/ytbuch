@@ -122,4 +122,27 @@ CREATE TABLE IF NOT EXISTS user_session (
     mfa_fails INTEGER,
     mfa_lock_until INTEGER
 );
+CREATE TABLE IF NOT EXISTS login_events (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER,
+    user_login VARCHAR,
+    event VARCHAR,
+    ip VARCHAR,
+    user_agent VARCHAR,
+    detail VARCHAR,
+    created_at VARCHAR
+);
+CREATE TABLE IF NOT EXISTS email_confirmation_tokens (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER,
+    token_hash VARCHAR,
+    expires_at INTEGER,
+    used INTEGER
+);
+CREATE TABLE IF NOT EXISTS user_signup (
+    id INTEGER PRIMARY KEY,
+    user_id INTEGER,
+    confirmed_at VARCHAR,
+    pending_company VARCHAR
+);
 ";

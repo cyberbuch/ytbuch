@@ -7,8 +7,9 @@
 Грешката е `{"detail":"..."}`.
 Списъците са `{"items","count","limit":50,"offset":0}`.
 
-Публични са само `/health`, `/ready`, `/readyz` и шестте входни пътя:
-`/v1/auth/token`, `/v1/auth/mfa`, `/v1/auth/register`,
+Публични са само `/health`, `/ready`, `/readyz` и входните пътища:
+`/v1/auth/token`, `/v1/auth/mfa`, `/v1/auth/logout`, `/v1/auth/register`,
+`/v1/auth/confirm-email`, `/v1/auth/resend-confirmation`,
 `/v1/auth/forgot-password`, `/v1/auth/reset-password` и
 `/v1/auth/registration-status`. Всичко друго под `/v1` иска валиден токен —
 иначе `401`, дори непознат път.
@@ -30,14 +31,20 @@
 |-------|-----|----------------|
 | POST | `/v1/auth/token` | `{"sub"\|"email","password"}` → `access_token`, `token_type`, `sub`, `expires_in` |
 | GET | `/v1/auth/registration-status` | `{"ok":1,"registration_enabled":0\|1}`. Липсващ ключ е `1` |
-| POST | `/v1/auth/register` | име, email, парола, фирма, ЕИК. `201` с `company_id`. Роля `admin` |
+| POST | `/v1/auth/register` | име, email, парола, фирма, ЕИК. `201` с едно и също съобщение при свободен и зает имейл. Фирмата **не** се създава веднага — чака в `user_signup` до потвърждение. Без настроена поща е `503` |
+| POST | `/v1/auth/confirm-email` | `{"token"}` → `{"ok":1,"message"}`. Потвърждава имейла, създава чакащата фирма със сметкоплан, дава роля „Администратор на фирма“ и я прави активна. Токенът е еднократен и вали 48 часа; иначе `422` |
+| POST | `/v1/auth/resend-confirmation` | `{"email"}` → едно и също съобщение, независимо дали имейлът съществува. Нов линк се праща само за непотвърдена регистрация |
 | POST | `/v1/auth/forgot-password` | `{"email"}`. Винаги едно и също `message`, ако акаунтът съществува или не |
 | POST | `/v1/auth/reset-password` | `{"token","password","password_confirmation"}`. Токенът важи 1 час и веднъж |
 | GET | `/v1/me` | `sub`, `username`, `id`, `email`, `name`, `is_super_admin`, `role_id`, `totp_enabled`, `permissions` |
 | POST | `/v1/auth/mfa` | `{"mfa_token","code"}` → същият token отговор. Кодът е TOTP или резервен. Пет грешни кода заключват 2FA за 15 минути — после `429` и за верен код |
+| POST | `/v1/auth/logout` | винаги `{"ok":true}`. Обезсилва сесията (версията расте) и записва събитие в лога; невалиден токен не е грешка |
 
 Празно `email`/`sub` е `422` `email или sub е задължителен`.
 Неактивен потребител е `403` `потребителят е неактивен`.
+Непотвърден имейл е `403` `Потвърдете имейла си. Проверете пощата за линка.`
+Смяната на парола по токен потвърждава и непотвърден имейл — достъпът до
+пощата е доказан.
 Потребителят за вход не се сменя. Имейлът е отделно поле. И двете влизат.
 
 Регистрацията е включена, докато `auth.registration_enabled` не е `0` или `false`.
@@ -92,7 +99,7 @@ QR е SVG картинка. Резервните кодове се показв�
 | PUT | `/v1/active-company` | `{"company_id":1}`. Само фирма с достъп, иначе 404 |
 | GET | `/v1/dashboard` | суми от фактурите на активната фирма |
 | GET, POST | `/v1/companies/{id}/users` | потребители на фирмата (супер администратор или админ на нея). POST добавя съществуващ или нов потребител с роля; отговорът включва списък `roles` за избора |
-| PATCH, DELETE | `/v1/companies/{id}/users/{user_id}` | смяна на роля / премахване от фирмата. Собственият потребител не се маха |
+| PATCH, DELETE | `/v1/companies/{id}/users/{user_id}` | смяна на роля / премахване от фирмата. Собственият потребител не се маха; последната фирма на потребител също не се маха (422) |
 
 Таблото връща `company_id` (активната фирма), `year`, `invoices_draft`,
 `invoices_posted`, `receivables`, `payables`, `vat_output`, `vat_input`,
@@ -477,8 +484,11 @@ QR е SVG картинка. Резервните кодове се показв�
 
 | Метод | Път | Бележка |
 |-------|-----|---------|
-| GET, POST | `/v1/users` | списък и създаване, само супер администратор. Паролата е поне 8 знака |
-| PATCH, DELETE | `/v1/users/{id}` | частичен PATCH. Смяна на имейл иска нова парола |
+| GET, POST | `/v1/users` | списък и създаване, само супер администратор. Паролата е поне 8 знака. `memberships: [{company_id, role_id}]` е задължително за обикновен потребител (иначе 422), за супер администратор се пропуска |
+| PATCH, DELETE | `/v1/users/{id}` | частичен PATCH. Смяна на имейл иска нова парола. Подадено `memberships` наглася членствата — маха фирмите, които ги няма в списъка. Изтриването маха и членствата |
+| GET | `/v1/admin/access` | админ панел: `users` (с `memberships`), `roles`, `companies` |
+| GET | `/v1/admin/login-events` | лог за сесиите с филтри `user`, `event` и пагинация; най-новите първо |
+| POST | `/v1/admin/users/{id}/revoke-sessions` | прекратява сесиите на потребителя → `{"ok":true,"session_version"}` |
 | GET, POST | `/v1/roles` | `permissions` е списък от низове, само супер администратор. Проверява ги `gate.rs` по маршрут; без право е `403` |
 | PATCH, DELETE | `/v1/roles/{id}` | само супер администратор |
 | GET | `/v1/exchange-rates` | `date`, `base`, `items`. Без дата е последният ден |

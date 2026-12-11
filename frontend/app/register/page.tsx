@@ -4,16 +4,16 @@
 
 import { FormEvent, useEffect, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { useI18n } from "../../components/I18nProvider";
 import { api } from "../../lib/api";
 
 export default function RegisterPage() {
   const { t } = useI18n();
-  const router = useRouter();
   const [step, setStep] = useState(1);
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
+  const [sent, setSent] = useState(false);
+  const [msg, setMsg] = useState("");
   const [error, setError] = useState("");
   const [form, setForm] = useState({
     name: "",
@@ -64,7 +64,21 @@ export default function RegisterPage() {
     setBusy(true);
     try {
       await api.post("/v1/auth/register", form);
-      router.push("/login");
+      setSent(true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const resend = async () => {
+    setError("");
+    setMsg("");
+    setBusy(true);
+    try {
+      await api.post("/v1/auth/resend-confirmation", { email: form.email });
+      setMsg(t("register.resent"));
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -81,6 +95,28 @@ export default function RegisterPage() {
         <div className="card login-card">
           <h1 className="login-title">{t("register.title")}</h1>
           <p className="error-text">{t("register.disabled")}</p>
+          <p className="muted login-links">
+            <Link href="/login">{t("login.title")}</Link>
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  if (sent) {
+    return (
+      <div className="login-wrap">
+        <div className="card login-card">
+          <h1 className="login-title">{t("register.check_email_title")}</h1>
+          <p className="muted" style={{ marginTop: 0 }}>{t("register.check_email")}</p>
+          <p className="muted">{form.email}</p>
+          {error && <div className="error-text">{error}</div>}
+          {msg && <div className="muted">{msg}</div>}
+          <div className="form-actions">
+            <button type="button" className="btn" disabled={busy} onClick={() => void resend()}>
+              {t("register.resend")}
+            </button>
+          </div>
           <p className="muted login-links">
             <Link href="/login">{t("login.title")}</Link>
           </p>

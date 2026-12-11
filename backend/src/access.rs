@@ -111,13 +111,113 @@ pub async fn users_index(
     Query(q): Query<PageQuery>,
 ) -> Result<Json<Value>, ApiError> {
     crate::members::require_super_admin(&st, &headers).await?;
-    let rows = st
-        .db
+    Ok(paginate(users_all(&st.db).await?, &q))
+}
+
+/// Всички потребители — за админ панела и списъка.
+pub async fn users_all(db: &Db) -> Result<Vec<Value>, ApiError> {
+    let rows = db
         .query(&format!("{USER_SEL} ORDER BY name"))
         .await
         .map_err(db_err)?;
-    let items: Vec<Value> = rows.iter().map(user_json).collect();
-    Ok(paginate(items, &q))
+    Ok(rows.iter().map(user_json).collect())
+}
+
+/// Членствата от заявката: `[{company_id, role_id}]`. Непълните редове и
+/// повторенията по фирма се махат.
+fn parse_memberships(obj: &serde_json::Map<String, Value>) -> Result<Option<Vec<(i32, i32)>>, ApiError> {
+    let Some(raw) = obj.get("memberships") else {
+        return Ok(None);
+    };
+    let Value::Array(items) = raw else {
+        return Err(api_err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "memberships трябва да е списък",
+        ));
+    };
+    let mut out: Vec<(i32, i32)> = Vec::new();
+    for item in items {
+        let Value::Object(m) = item else {
+            return Err(api_err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "memberships трябва да е списък от обекти",
+            ));
+        };
+        let company_id = form::i32_field(m, "company_id")?.unwrap_or(0);
+        let role_id = form::i32_field(m, "role_id")?.unwrap_or(0);
+        if company_id <= 0 || role_id <= 0 {
+            continue;
+        }
+        if !out.iter().any(|(c, _)| *c == company_id) {
+            out.push((company_id, role_id));
+        }
+    }
+    Ok(Some(out))
+}
+
+async fn existing_memberships(db: &Db, user_id: i32) -> Result<Vec<(i32, i32)>, ApiError> {
+    let rows = db
+        .query(&format!(
+            "SELECT company_id, role_id FROM user_companies WHERE user_id = {user_id}"
+        ))
+        .await
+        .map_err(db_err)?;
+    Ok(rows
+        .iter()
+        .map(|r| (cell_i32_at(r, 0), cell_i32_at(r, 1)))
+        .collect())
+}
+
+/// Всеки потребител освен супер администратора трябва да е обвързан с
+/// фирма и роля — иначе остава без достъп до нищо.
+async fn check_memberships(db: &Db, is_super: i32, list: &[(i32, i32)]) -> Result<(), ApiError> {
+    if is_super == 1 {
+        return Ok(());
+    }
+    if list.is_empty() {
+        return Err(api_err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "потребителят трябва да е обвързан с поне една фирма и роля",
+        ));
+    }
+    for (company_id, role_id) in list {
+        let found = db
+            .query(&format!("SELECT id FROM companies WHERE id = {company_id}"))
+            .await
+            .map_err(db_err)?;
+        if found.is_empty() {
+            return Err(api_err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "фирмата не е намерена",
+            ));
+        }
+        let found = db
+            .query(&format!("SELECT id FROM roles WHERE id = {role_id}"))
+            .await
+            .map_err(db_err)?;
+        if found.is_empty() {
+            return Err(api_err(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "ролята не е намерена",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Наглася членствата: маха фирмите, които ги няма в списъка, и дава
+/// останалите. Супер администраторът няма членства.
+async fn sync_memberships(db: &Db, user_id: i32, list: &[(i32, i32)]) -> Result<(), ApiError> {
+    let wanted: Vec<i32> = list.iter().map(|(c, _)| *c).collect();
+    for company_id in crate::members::company_ids_of(db, user_id).await? {
+        if !wanted.contains(&company_id) {
+            crate::members::revoke(db, user_id, company_id).await?;
+        }
+    }
+    for (company_id, role_id) in list {
+        crate::members::grant(db, user_id, *company_id, *role_id).await?;
+    }
+    Ok(())
 }
 
 pub async fn users_create(
@@ -143,6 +243,8 @@ pub async fn users_create(
     let is_active = form::flag_field(obj, "is_active")?.unwrap_or(1);
     let is_super = form::flag_field(obj, "is_super_admin")?.unwrap_or(0);
     let role_id = form::i32_field(obj, "role_id")?.unwrap_or(0);
+    let memberships = parse_memberships(obj)?.unwrap_or_default();
+    check_memberships(&st.db, is_super, &memberships).await?;
     if identity::email_taken(&st.db, &email, 0).await? {
         return Err(api_err(StatusCode::CONFLICT, "имейлът вече се ползва"));
     }
@@ -163,6 +265,12 @@ pub async fn users_create(
     if let Err(e) = identity::ensure_login(&st.db, id, &email).await {
         let _ = st.db.exec(&format!("DELETE FROM users WHERE id = {id}")).await;
         return Err(e);
+    }
+    if is_super != 1 {
+        if let Err(e) = sync_memberships(&st.db, id, &memberships).await {
+            let _ = st.db.exec(&format!("DELETE FROM users WHERE id = {id}")).await;
+            return Err(e);
+        }
     }
     Ok((StatusCode::CREATED, Json(user_one(&st.db, id).await?)))
 }
@@ -213,6 +321,12 @@ pub async fn users_update(
             "последният супер администратор не може да се махне",
         ));
     }
+    let memberships = parse_memberships(obj)?;
+    let list = match &memberships {
+        Some(list) => list.clone(),
+        None => existing_memberships(&st.db, id).await?,
+    };
+    check_memberships(&st.db, next_super, &list).await?;
     if let Some(v) = name {
         st.db
             .exec(&format!("UPDATE users SET name = {} WHERE id = {id}", lit(v.trim())))
@@ -246,6 +360,9 @@ pub async fn users_update(
     if let Some(pass) = password {
         let mail = email.as_deref().unwrap_or(&current.email).trim();
         identity::set_email(&st.db, id, mail, &pass).await?;
+    }
+    if memberships.is_some() && next_super != 1 {
+        sync_memberships(&st.db, id, &list).await?;
     }
     Ok(Json(user_one(&st.db, id).await?))
 }
@@ -289,6 +406,10 @@ pub async fn users_delete(
         .await
         .map_err(db_err)?;
     st.db
+        .exec(&format!("DELETE FROM user_companies WHERE user_id = {id}"))
+        .await
+        .map_err(db_err)?;
+    st.db
         .exec(&format!("DELETE FROM users WHERE id = {id}"))
         .await
         .map_err(db_err)?;
@@ -301,13 +422,16 @@ pub async fn roles_index(
     Query(q): Query<PageQuery>,
 ) -> Result<Json<Value>, ApiError> {
     crate::members::require_super_admin(&st, &headers).await?;
-    let rows = st
-        .db
+    Ok(paginate(roles_all(&st.db).await?, &q))
+}
+
+/// Всички роли с правата им — за админ панела и списъка.
+pub async fn roles_all(db: &Db) -> Result<Vec<Value>, ApiError> {
+    let rows = db
         .query("SELECT id, name, description, permissions, created_at FROM roles ORDER BY name")
         .await
         .map_err(db_err)?;
-    let items: Vec<Value> = rows.iter().map(role_json).collect();
-    Ok(paginate(items, &q))
+    Ok(rows.iter().map(role_json).collect())
 }
 
 async fn role_one(db: &Db, id: i32) -> Result<Value, ApiError> {

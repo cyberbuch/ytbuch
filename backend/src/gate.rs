@@ -28,7 +28,10 @@ pub fn is_public(path: &str) -> bool {
         path,
         "/v1/auth/token"
             | "/v1/auth/mfa"
+            | "/v1/auth/logout"
             | "/v1/auth/register"
+            | "/v1/auth/confirm-email"
+            | "/v1/auth/resend-confirmation"
             | "/v1/auth/forgot-password"
             | "/v1/auth/reset-password"
             | "/v1/auth/registration-status"
@@ -77,7 +80,10 @@ pub fn required_permission(method: &Method, path: &str) -> Access {
         Some("invoices") => Access::Key("invoices"),
         Some("scans") => Access::Key("scans"),
         Some("journal") => Access::Key("journal"),
-        Some("accounting-periods") | Some("opening-balances") | Some("closing-steps") => Access::Key("periods"),
+        Some("accounting-periods")
+        | Some("opening-balances")
+        | Some("closing-steps")
+        | Some("closing-operations") => Access::Key("periods"),
         Some("vat") | Some("oss") | Some("vat-operations") => Access::Key("vat"),
         Some("bank-accounts") | Some("bank-transactions") | Some("bank-matching-rules") => Access::Key("banking"),
         Some("fixed-assets") | Some("fixed-asset-categories") => Access::Key("assets"),
@@ -102,7 +108,7 @@ pub fn required_permission(method: &Method, path: &str) -> Access {
             // Номенклатурите са статичен каталог, четат ги много екрана.
             _ => Access::Any,
         },
-        Some("users") | Some("roles") => Access::Key("users"),
+        Some("users") | Some("roles") | Some("admin") => Access::Key("users"),
         Some("system-settings") => Access::Key("settings"),
         Some("exchange-rates") => Access::Key("rates"),
         // За всеки влязъл: профил, табло, превключвател на фирма, каталози.
@@ -190,7 +196,10 @@ mod tests {
     fn only_auth_entry_points_are_public() {
         assert!(is_public("/v1/auth/token"));
         assert!(is_public("/v1/auth/mfa"));
+        assert!(is_public("/v1/auth/logout"));
         assert!(is_public("/v1/auth/register"));
+        assert!(is_public("/v1/auth/confirm-email"));
+        assert!(is_public("/v1/auth/resend-confirmation"));
         assert!(is_public("/v1/auth/forgot-password"));
         assert!(is_public("/v1/auth/reset-password"));
         assert!(is_public("/v1/auth/registration-status"));
@@ -240,6 +249,8 @@ mod tests {
         assert_eq!(perm("GET", "/v1/journal"), Access::Key("journal"));
         assert_eq!(perm("GET", "/v1/journal/4"), Access::Key("journal"));
         assert_eq!(perm("POST", "/v1/accounting-periods/close"), Access::Key("periods"));
+        assert_eq!(perm("GET", "/v1/closing-operations/preview"), Access::Key("periods"));
+        assert_eq!(perm("POST", "/v1/closing-operations/run"), Access::Key("periods"));
         assert_eq!(perm("POST", "/v1/opening-balances"), Access::Key("periods"));
         assert_eq!(perm("GET", "/v1/vat/registers"), Access::Key("vat"));
         assert_eq!(perm("GET", "/v1/vat/export"), Access::Key("vat"));
@@ -265,6 +276,12 @@ mod tests {
         assert_eq!(perm("POST", "/v1/saft/movement-mappings/defaults"), Access::Key("saft"));
         assert_eq!(perm("GET", "/v1/users"), Access::Key("users"));
         assert_eq!(perm("PATCH", "/v1/roles/2"), Access::Key("users"));
+        assert_eq!(perm("GET", "/v1/admin/access"), Access::Key("users"));
+        assert_eq!(perm("GET", "/v1/admin/login-events"), Access::Key("users"));
+        assert_eq!(
+            perm("POST", "/v1/admin/users/3/revoke-sessions"),
+            Access::Key("users")
+        );
         assert_eq!(perm("PUT", "/v1/system-settings"), Access::Key("settings"));
         assert_eq!(perm("POST", "/v1/system-settings/s3-backup"), Access::Key("settings"));
         assert_eq!(perm("POST", "/v1/exchange-rates/import"), Access::Key("rates"));

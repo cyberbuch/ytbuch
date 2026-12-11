@@ -7,6 +7,7 @@
 
 mod access;
 mod addr;
+mod admin;
 mod asset_ops;
 mod assets;
 mod audit;
@@ -43,6 +44,7 @@ mod invoice_ubl;
 mod invoices;
 mod journal_manual;
 mod lists;
+mod login_log;
 mod mfg;
 mod mfg_cards;
 mod mfg_files;
@@ -87,6 +89,7 @@ mod scan;
 mod schema5;
 mod schema_late;
 mod session;
+mod signup;
 mod smap;
 mod smap_def;
 mod settings;
@@ -122,6 +125,10 @@ mod fiscal_check;
 mod mfg_check;
 #[cfg(test)]
 mod session_check;
+#[cfg(test)]
+mod access_check;
+#[cfg(test)]
+mod signup_check;
 
 use std::env;
 use std::net::SocketAddr;
@@ -250,7 +257,16 @@ async fn main() {
             "/v1/auth/mfa",
             post(session::mfa).layer(rate_limit::auth_layer()),
         )
+        .route("/v1/auth/logout", post(session::logout))
         .route("/v1/auth/registration-status", get(auth_flow::registration_status))
+        .route(
+            "/v1/auth/confirm-email",
+            post(auth_flow::confirm_email).layer(rate_limit::auth_layer()),
+        )
+        .route(
+            "/v1/auth/resend-confirmation",
+            post(auth_flow::resend_confirmation).layer(rate_limit::auth_layer()),
+        )
         .route(
             "/v1/auth/register",
             post(auth_flow::register).layer(rate_limit::auth_layer()),
@@ -569,6 +585,12 @@ async fn main() {
         .route(
             "/v1/roles/{id}",
             patch(access::roles_update).delete(access::roles_delete),
+        )
+        .route("/v1/admin/access", get(admin::access_pack))
+        .route("/v1/admin/login-events", get(admin::login_events))
+        .route(
+            "/v1/admin/users/{id}/revoke-sessions",
+            post(admin::revoke_sessions),
         )
         .route("/v1/exchange-rates", get(rates::index))
         .route("/v1/exchange-rates/rate", get(rates::rate))

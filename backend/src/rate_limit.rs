@@ -51,7 +51,7 @@ pub fn client_ip<T>(req: &Request<T>) -> Option<IpAddr> {
     Some(peer.ip())
 }
 
-fn trusted_peer(ip: IpAddr) -> bool {
+pub(crate) fn trusted_peer(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback() || v4.is_private() || v4.is_link_local(),
         IpAddr::V6(v6) => v6.is_loopback() || v6.is_unique_local(),

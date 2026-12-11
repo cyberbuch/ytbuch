@@ -357,6 +357,16 @@ pub async fn remove(
     membership_role(&st.db, user_id, company_id)
         .await?
         .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "потребителят не е във фирмата"))?;
+    // Без последната фирма потребителят остава без достъп до нищо.
+    let target = identity::by_id(&st.db, user_id)
+        .await?
+        .ok_or_else(|| api_err(StatusCode::NOT_FOUND, "потребителят не е намерен"))?;
+    if target.is_super_admin != 1 && company_ids_of(&st.db, user_id).await?.len() <= 1 {
+        return Err(api_err(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "потребителят трябва да остане обвързан с поне една фирма",
+        ));
+    }
     revoke(&st.db, user_id, company_id).await?;
     Ok(StatusCode::NO_CONTENT)
 }

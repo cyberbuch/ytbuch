@@ -238,8 +238,12 @@ export async function loginMfa(mfaToken: string, code: string): Promise<TokenRes
   return data;
 }
 
+// Изход: сървърът обезсилва сесията, а токенът се маха веднага —
+// заявката вече е взела заглавния блок с токена.
 export function logout(): void {
+  const pending = api.post("/v1/auth/logout").catch(() => undefined);
   setToken(null);
+  void pending;
 }
 
 export interface MeCompany {
